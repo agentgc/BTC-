@@ -1,0 +1,125 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>BTC 5M / 15M Predictor</title>
+<link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;800&family=Barlow:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;background:#0d1b2a;color:#e8eef5;font:15px/1.45 Barlow,system-ui,sans-serif;padding:12px;max-width:1100px;margin:auto}
+h1,h2,.v,.cd{font-family:'Barlow Condensed',Impact,sans-serif;margin:6px 0}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:14px}
+section{background:#162a40;border-radius:8px;padding:12px;min-width:0}.v{font-size:56px;font-weight:800;text-align:center;padding:14px;border-radius:6px;background:#8a7240;color:#fff;line-height:1}
+.up{background:#0d7a45}.dn{background:#b3303d}.cd{font-size:44px}table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}td,th{text-align:left;padding:3px 6px 3px 0;border-bottom:1px solid #2a425c}
+.scroll{overflow:auto;max-height:320px}button,a.b{background:#e8eef5;color:#0d1b2a;border:0;border-radius:5px;padding:8px 12px;font:600 14px Barlow,sans-serif;text-decoration:none;display:inline-block;margin:4px 4px 0 0;cursor:pointer}
+input{width:80px;background:#0d1b2a;color:inherit;border:1px solid #47627e;padding:4px}label{display:inline-block;margin:4px 12px 4px 0}.warn{background:#5a3b12;padding:8px;border-radius:6px;margin:8px 0}small{color:#a9bcd0}
+</style></head><body>
+<h1>BTC 5M / 15M Predictor</h1>
+<div class="warn">Paper-trading tool. polymarket.com blocks new positions from the United States. The model is unproven, and a BUY call is not financial advice.</div>
+<div id="blocked" class="warn" hidden><b>Live data is blocked here.</b> A file preview can’t connect to price feeds. Deploy this file and open the web address in Safari or Chrome.</div><div id="top"></div><div id="feeds"></div>
+<div class="grid"><section id="c300"></section><section id="c900"></section></div>
+<section style="margin-top:14px"><h2>Settings</h2><div id="set"></div><button id="snd">Sound: off</button><button id="unlock">Reset daily loss lock</button></section>
+<section style="margin-top:14px"><h2>Paper ledger</h2><div id="stats"></div><button id="csv">Export CSV</button><button id="wipe">Reset ledger</button></section>
+<script>
+const $=i=>document.getElementById(i),now=()=>Date.now(),clamp=(x,a,b)=>Math.max(a,Math.min(b,x));
+const load=(k,d)=>{try{return JSON.parse(localStorage.getItem(k))??d}catch{return d}},save=(k,v)=>{try{localStorage.setItem(k,JSON.stringify(v))}catch{}};
+let S=Object.assign({bank:100,risk:2,maxStake:5,minEdge:5,dayLoss:10,combined:false},load('set',{}));
+let L=Object.assign({trades:[],wins:{},results:[],resetAt:0},load('ledger',{}));
+const F={binance:{},coinbase:{},chainlink:{}},med=[],cl=[],twap=[],flow=[],M={},sig={},alerted={};let sound=false,ac,seed=null,locked=false;
+const money=x=>x==null?'n/a':'$'+x.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2}),pct=x=>(x*100).toFixed(1)+'%',cents=x=>x==null?'n/a':+(x*100).toFixed(1)+'¢';
+const tm=(t,z)=>new Date(t*1000).toLocaleTimeString('en-US',{timeZone:z,hour:'numeric',minute:'2-digit'}),day=t=>new Date(t).toLocaleDateString('en-US',{timeZone:'America/Chicago'});
+
+/* price feeds */
+function blocked(){$('blocked').hidden=false}
+function sock(url,open,msg,ping,every){let w,t;const go=()=>{try{w=new WebSocket(url)}catch{blocked();setTimeout(go,5000);return}w.onopen=()=>{open(w);if(ping)t=setInterval(()=>w.readyState==1&&w.send(ping),every)};w.onmessage=e=>{try{msg(JSON.parse(e.data))}catch{}};w.onclose=()=>{clearInterval(t);setTimeout(go,2000)}};go()}
+const tick=(n,p)=>{F[n]={p:+p,t:now()}};
+sock('wss://stream.binance.com:9443/ws/btcusdt@aggTrade',()=>{},d=>{if(d.p){tick('binance',d.p);flow.push({t:now(),q:+d.q*(d.m?-1:1)})}});
+sock('wss://ws-feed.exchange.coinbase.com',w=>w.send(JSON.stringify({type:'subscribe',product_ids:['BTC-USD'],channels:['ticker']})),d=>{if(d.type=='ticker')tick('coinbase',d.price)});
+sock('wss://ws-live-data.polymarket.com',w=>w.send(JSON.stringify({action:'subscribe',subscriptions:['crypto_prices_chainlink','crypto_prices_twap_sixty'].map(topic=>({topic,type:'*',filters:''}))})),d=>{
+ const p=d.payload;if(!p||!String(p.symbol).toLowerCase().startsWith('btc'))return;const a=d.topic.includes('twap')?twap:cl;
+ for(const x of p.data||[p]){const v=+(x.value??x.full_accuracy_value),t=+(x.timestamp??d.timestamp);if(v>0){a.push({t,p:v});if(a===cl&&!p.data)tick('chainlink',v)}}
+ a.sort((x,y)=>x.t-y.t);while(a.length&&a[0].t<now()-1e6)a.shift()},'PING',5000);
+const fresh=(n,ms=2000)=>F[n].p&&now()-F[n].t<ms;
+const median=()=>{const v=['binance','coinbase'].filter(n=>fresh(n)).map(n=>F[n].p);return v.length?v.reduce((a,b)=>a+b)/v.length:null};
+fetch('https://api.exchange.coinbase.com/products/BTC-USD/candles?granularity=60').then(r=>r.json()).then(c=>{const a=c.slice(0,61).reverse(),v=n=>{const r=a.slice(-n-1);let s=0,w=0;for(let i=1;i<r.length;i++){const k=Math.pow(.5,(r.length-1-i)/(n/4));s+=k*Math.log(r[i][4]/r[i-1][4])**2/60;w+=k}return Math.sqrt(s/w)};seed={15:v(15),60:v(60)}}).catch(()=>{});
+function sigma(min){const a=med.filter(x=>x.t>now()-min*6e4);let s=0,w=0;for(let i=1;i<a.length;i++){const dt=(a[i].t-a[i-1].t)/1000;if(dt>3)continue;const k=Math.pow(.5,(now()-a[i].t)/(min*15000));s+=k*Math.log(a[i].p/a[i-1].p)**2/dt;w+=k}
+ const live=w?Math.sqrt(s/w):0,f=Math.min(1,a.length/(min*60));return seed?f*live+(1-f)*seed[min]:(a.length>300?live:null)}
+
+/* market discovery and order books */
+async function market(tf){const start=Math.floor(now()/1000/tf)*tf,slug=`btc-updown-${tf/60}m-${start}`;let m=M[tf];
+ if(!m||m.start!=start){m?.ws?.close();m=M[tf]={tf,start,end:start+tf,slug,book:{}};delete sig[tf]}
+ if(m.ids&&(m.ptb||now()-m.asked<5000))return;if(m.busy)return;m.busy=true;
+ try{const r=await fetch('https://gamma-api.polymarket.com/events/slug/'+slug);if(!r.ok)throw r.status;const e=await r.json(),k=e.markets[0],o=JSON.parse(k.outcomes),ids=JSON.parse(k.clobTokenIds);
+  m.asked=now();m.ptb=+e.eventMetadata?.priceToBeat||null;m.rate=k.feeSchedule?.rate??null;m.minSize=k.orderMinSize||5;m.rules=k.description;m.err='';
+  if(!m.ids){m.ids={Up:ids[o.indexOf('Up')],Down:ids[o.indexOf('Down')]};stream(m)}}catch(e){m.err='Market lookup failed ('+e+')'}m.busy=false}
+function setBook(m,id,bids,asks){const map=a=>new Map(a.map(x=>[+x.price,+x.size]));m.book[id]={b:map(bids),a:map(asks),t:now()}}
+function stream(m){try{const w=m.ws=new WebSocket('wss://ws-subscriptions-clob.polymarket.com/ws/market');w.onopen=()=>{w.send(JSON.stringify({assets_ids:Object.values(m.ids),type:'market'}));const t=setInterval(()=>w.readyState==1?w.send('PING'):clearInterval(t),10000)};
+ w.onmessage=e=>{let d;try{d=JSON.parse(e.data)}catch{return}for(const x of [].concat(d)){if(x.event_type=='book')setBook(m,x.asset_id,x.bids,x.asks);for(const c of x.price_changes||[]){const b=m.book[c.asset_id];if(!b)continue;const s=c.side=='BUY'?b.b:b.a;+c.size?s.set(+c.price,+c.size):s.delete(+c.price);b.t=now()}}}}catch{}}
+setInterval(()=>{for(const m of Object.values(M))for(const id of Object.values(m.ids||{}))if(!m.book[id]||now()-m.book[id].t>1000)fetch('https://clob.polymarket.com/book?token_id='+id).then(r=>r.json()).then(d=>d.bids&&setBook(m,id,d.bids,d.asks)).catch(()=>{})},1200);
+function quote(m,side){const b=m.book[m.ids?.[side]];if(!b||now()-b.t>2000||!b.a.size||!b.b.size)return null;const ask=Math.min(...b.a.keys()),bid=Math.max(...b.b.keys());return{ask,bid,size:b.a.get(ask)}}
+
+/* model */
+function Phi(z){const t=1/(1+.2316419*Math.abs(z)),d=.3989423*Math.exp(-z*z/2),p=d*t*(.3193815+t*(-.3565638+t*(1.781478+t*(-1.821256+t*1.330274))));return z>0?1-p:p}
+const at=(a,t,tol)=>{let best=null;for(const x of a)if(Math.abs(x.t-t)<=tol&&(!best||Math.abs(x.t-t)<Math.abs(best.t-t)))best=x;return best?.p};
+function model(m){const left=m.end-now()/1000,md=median(),ref=fresh('chainlink',4000)?F.chainlink.p:null;let K=m.ptb,src='official price to beat';
+ if(!K){K=at(twap,m.start*1000,2000);src='estimated strike (Chainlink TWAP)'}if(!K){K=at(med,m.start*1000,3000);src=K?'estimated strike (exchange median, no signals)':'strike unavailable'}
+ const price=ref??md,s15=sigma(15),s60=sigma(60),sg=s15&&s60?Math.max(s15,s60):null;const x={left,price,K,src,s15,s60,ref,md};
+ if(!price||!K||!sg||left<=0)return x;const N=r=>Phi(r);
+ x.base=N(Math.log(price/K)/(sg*Math.sqrt(left)));let fwd=price,sd;
+ if(left>60)sd=sg*Math.sqrt(left-40);else{const w=(60-left)/60,seen=cl.filter(a=>a.t>=(m.end-60)*1000),avg=seen.length?seen.reduce((a,b)=>a+b.p,0)/seen.length:price;fwd=w*avg+(1-w)*price;sd=(left/60)*sg*Math.sqrt(left/3);x.gap=w>.1&&seen.length<(60-left)*.6}
+ const tw=N(Math.log(fwd/K)/Math.max(sd,1e-9));x.twapAdj=tw-x.base;
+ const ret=n=>{const p=at(med,now()-n*1000,2500);return p&&md?Math.log(md/p)/(sg*Math.sqrt(n)):0};
+ let mom=clamp((ret(30)+ret(60))/4,-1,1)*.02;const fl=flow.filter(a=>a.t>now()-30000),tot=fl.reduce((a,b)=>a+Math.abs(b.q),0);let of=tot&&fresh('binance')?fl.reduce((a,b)=>a+b.q,0)/tot*.02:0;
+ const c=clamp(mom+of,-.04,.04);x.mom=mom;x.of=of;x.up=clamp(.5+(clamp(tw+c,0,1)-.5)*.92,.02,.98);return x}
+
+/* decision */
+const fee=(p,r)=>r*p*(1-p);
+const lossToday=()=>-L.trades.filter(t=>t.result&&t.at>L.resetAt&&day(t.at)==day(now())).reduce((a,t)=>a+t.pl,0);
+function evaluate(m,x){m.raw=null;const no=why=>({no:why});if(load('lock',false)||locked)return no('Daily loss limit reached.');
+ if(m.err)return no(m.err);if(x.up==null)return no(!x.K?'No strike for this window yet. Wait for the next one.':'Waiting for price and volatility data.');
+ if(x.src.includes('median')||!x.ref)return no('No Chainlink reference, so the settlement price can’t be trusted.');if(!x.md)return no('Exchange prices are more than 2 seconds old.');
+ if(x.left<20)return no('Under 20 seconds left.');if(x.gap)return no('Missing part of the final-minute average.');if(m.rate==null)return no('The live fee rate is missing.');
+ const c=['Up','Down'].map(side=>{const q=quote(m,side);if(!q)return null;const p=side=='Up'?x.up:1-x.up;return{side,p,q,edge:p-q.ask-fee(q.ask,m.rate)}}).filter(Boolean).sort((a,b)=>b.edge-a.edge)[0];
+ if(!c)return no('Order book is missing or stale.');
+ if(c.q.ask-c.q.bid>.0301)return no(`Spread is ${cents(c.q.ask-c.q.bid)}, wider than 3¢.`);
+ if(c.edge<S.minEdge/100)return no(`Model says ${pct(c.p)} ${c.side}, but it costs ${cents(c.q.ask)} plus fees. Not enough edge.`);
+ let max=c.q.ask;for(let a=c.q.ask;a<.99;a+=.001)if(c.p-a-fee(a,m.rate)>=S.minEdge/100)max=a;max=Math.floor(max*100+1e-6)/100;max=Math.max(max,c.q.ask);
+ m.raw=c.edge;m.rawSide=c.side;const cost=c.q.ask+fee(c.q.ask,m.rate),cap=S.bank*S.risk/100;let stake=Math.min(S.bank*(c.p-cost)/(1-cost)/4,cap,S.maxStake);
+ if(!S.combined)stake=Math.min(stake,cap-L.trades.filter(t=>!t.result&&t.tf!=m.tf&&t.end>now()/1000).reduce((a,t)=>a+t.stake,0));
+ stake=Math.floor(stake);if(stake<1)return no('No stake left: your risk limit is under $1 or the other, correlated window is using it.');
+ return{...c,max,cost,stake,shares:stake/cost,grade:c.edge>=.1&&m.ptb?'A':c.edge>=.07?'B':'C'}}
+function signal(m,x){let s=sig[m.tf];const e=evaluate(m,x);
+ if(s&&now()<s.until){const q=quote(m,s.side);if(q&&q.ask>s.max)return{no:'Price moved, don’t chase.'};if(e.side!=s.side)return{no:e.no||'Signal changed.'};return s}
+ if(!e.side){delete sig[m.tf];return e}s=sig[m.tf]={...e,until:now()+10000};
+ const key=m.slug+s.side;
+ if(!L.trades.some(t=>t.key==key)){L.trades.push({key,slug:m.slug,tf:m.tf,end:m.end,at:now(),side:s.side,price:s.q.ask,p:s.p,stake:s.stake,shares:s.shares});save('ledger',L)}
+ if(!(s.edge<alerted[key]+.03)){alerted[key]=s.edge;if(sound){const o=ac.createOscillator();o.connect(ac.destination);o.start();o.stop(ac.currentTime+.25);try{new Notification(`BUY ${s.side} (${m.tf/60}m)`,{body:`${cents(s.q.ask)}, max ${cents(s.max)}, stake $${s.stake}`})}catch{}}}
+ return s}
+const ticket=(m,s)=>`BTC ${m.tf/60}-Minute, ${tm(m.start,'America/Chicago')}–${tm(m.end,'America/Chicago')} CT\nBuy ${s.side} at ${cents(s.q.ask)} or less. Do not chase above ${cents(s.max)}.\nStake $${s.stake} = about ${s.shares.toFixed(1)} shares\nIf it wins: payout ${money(s.shares)}, profit ${money(s.shares-s.stake)}. If it loses: you lose ${money(s.stake)}.`;
+
+/* settlement and display */
+async function settle(){const open=new Set([...L.trades.filter(t=>!t.result).map(t=>t.slug),...Object.keys(L.wins).filter(k=>!L.wins[k].result)]);
+ for(const slug of open){const [,,tf,start]=slug.split('-');if(now()/1000<+start+parseInt(tf)*60+10)continue;
+  try{const k=(await(await fetch('https://gamma-api.polymarket.com/events/slug/'+slug)).json()).markets[0],p=JSON.parse(k.outcomePrices).map(Number);if(!k.closed||!p.includes(1))continue;const res=JSON.parse(k.outcomes)[p.indexOf(1)];
+   for(const t of L.trades)if(t.slug==slug&&!t.result){t.result=res;t.pl=t.side==res?t.shares-t.stake:-t.stake}
+   if(L.wins[slug])L.wins[slug].result=res;L.results.unshift({slug,res,end:+start+parseInt(tf)*60});L.results=L.results.slice(0,20);save('ledger',L)}catch{}}
+ if(lossToday()>=S.bank*S.dayLoss/100){locked=true;save('lock',true)}stats()}
+const rows=a=>'<table>'+a.map(r=>'<tr>'+r.map(c=>`<td>${c}</td>`).join('')+'</tr>').join('')+'</table>';
+function card(tf){const m=M[tf];if(!m)return;const x=model(m),s=signal(m,x),el=$('c'+tf),d=x.price&&x.K?x.price-x.K:null,l=Math.max(0,Math.floor(x.left));
+ const w=L.wins[m.slug]??={snaps:{}};for(const t of [240,120,60,30])if(x.up!=null&&x.left<=t&&x.left>t-3&&w.snaps[t]==null){w.snaps[t]=x.up;save('ledger',L)}
+ const open=el.querySelector('details')?.open,v=x.up!=null;
+ el.innerHTML=`<h2>BTC ${tf/60}-minute</h2><div class="v ${s.side=='Up'?'up':s.side?'dn':''}">${s.side?'BUY '+s.side.toUpperCase():'DO NOT BUY'}</div>`+
+ (s.side?`<p style="white-space:pre-line"><b>${ticket(m,s)}</b></p>${rows([['Model / market',pct(s.p)+' / '+cents(s.q.ask)],['Edge after fee',pct(s.edge)],['Expected value',money(s.shares*s.p-s.stake)],['Break-even win rate',pct(s.cost)],['Confidence',s.grade],['Signal expires in',Math.ceil((s.until-now())/1000)+'s']])}<p>BTC is ${money(Math.abs(d))} ${d>=0?'above':'below'} the price to beat with ${l}s left, and the market asks ${cents(s.q.ask)} for ${s.side}.</p>${s.shares<m.minSize?`<small>Under ${m.minSize} shares: a resting limit order may be rejected.</small><br>`:''}<button data-copy="${tf}">Copy trade ticket</button>`:`<p>${s.no}</p>`)+
+ `<a class="b" target="_blank" rel="noopener" href="https://polymarket.com/event/${m.slug}">View market</a><div class="cd">${Math.floor(l/60)}:${String(l%60).padStart(2,'0')}</div><small>${tm(m.start,'America/Chicago')}–${tm(m.end,'America/Chicago')} CT, ${tm(m.start,'UTC')}–${tm(m.end,'UTC')} UTC</small>`+
+ rows([['Price to beat',money(x.K)+` <small>${x.src}</small>`],['BTC now',money(x.price)+(x.ref?' <small>Chainlink</small>':' <small>exchanges</small>')],['Distance',d==null?'n/a':(d>=0?'+':'-')+money(Math.abs(d))+` (${(d/x.K*100).toFixed(3)}%)`],['Sigma per second, 15m / 60m',[x.s15,x.s60].map(a=>a?a.toExponential(2):'n/a').join(' / ')],['Base P(Up)',v?pct(x.base):'n/a'],['TWAP adjustment',v?pct(x.twapAdj):'n/a'],['Momentum / order flow',v?pct(x.mom)+' / '+pct(x.of):'n/a'],['Final P(Up), shrunk and capped',v?pct(x.up):'n/a'],...['Up','Down'].map(n=>{const q=quote(m,n);return[n+' bid / ask',q?`${cents(q.bid)} / ${cents(q.ask)} (${q.size.toFixed(0)} shares), fee ${cents(fee(q.ask,m.rate||0))}`:'n/a']}),['Fee per share',`${m.rate??'?'} × p × (1 − p)`]])+`<details ${open?'open':''}><summary>Resolution rules</summary><small>${m.rules||'Not loaded'}</small></details>`}
+function stats(){const d=L.trades.filter(t=>t.result),n=d.length,sum=f=>d.reduce((a,t)=>a+f(t),0),pl=sum(t=>t.pl),st=sum(t=>t.stake);
+ const sn=Object.values(L.wins).filter(w=>w.result).flatMap(w=>Object.entries(w.snaps).map(([t,p])=>({t,p,y:+(w.result=='Up')}))),br=a=>a.length?(a.reduce((s,q)=>s+(q.p-q.y)**2,0)/a.length).toFixed(3):'n/a';
+ const cal=[0,1,2,3,4].map(i=>{const a=sn.filter(q=>Math.min(4,Math.floor(q.p*5))==i);return[`${i*20}–${i*20+20}%`,a.length?pct(a.reduce((s,q)=>s+q.y,0)/a.length):'n/a',a.length]});
+ $('stats').innerHTML=rows([['Trades settled',n],['Win rate',n?pct(sum(t=>+(t.pl>0))/n):'n/a'],['Paper P/L after fees',money(pl)],['ROI',st?pct(pl/st):'n/a'],['Brier (trades)',br(d.map(t=>({p:t.p,y:+(t.side==t.result)})))],...[240,120,60,30].map(t=>[`Brier at T-${t}s`,br(sn.filter(q=>q.t==t))])])+
+ '<h2>Calibration (predicted Up, actual Up, samples)</h2>'+rows(cal)+'<h2>Signal history</h2><div class="scroll">'+rows([['Time CT','Window','Side','Price','Stake','Result','P/L'],...[...L.trades].reverse().map(t=>[tm(t.at/1000,'America/Chicago'),t.tf/60+'m',t.side,cents(t.price),'$'+t.stake,t.result||'open',t.result?money(t.pl):''])])+'</div><h2>Last 20 settled windows</h2><div class="scroll">'+rows(L.results.map(r=>[tm(r.end,'America/Chicago'),r.slug.split('-')[2],r.res]))+'</div>'}
+function loop(){market(300);market(900);const p=median();if(p)med.push({t:now(),p});while(med.length>3700)med.shift();while(flow.length&&flow[0].t<now()-60000)flow.shift();
+ $('feeds').innerHTML=rows([...Object.entries(F).map(([n,f])=>[n,money(f.p),f.t?((now()-f.t)/1000).toFixed(1)+'s old':'not connected']),['Median (fresh exchanges)',money(p),''] ]);
+ const order=[300,900].sort((a,b)=>(M[b]?.raw??-1)-(M[a]?.raw??-1));order.forEach(card);const both=[300,900].filter(t=>M[t]?.raw!=null).sort((a,b)=>M[b].raw-M[a].raw);$('top').innerHTML=both.length==2?`<div class="warn"><b>TOP PICK: ${both[0]/60}-minute BUY ${M[both[0]].rawSide} has the bigger edge.</b> The two windows are correlated, so follow each card’s stake and don’t add to it.</div>`:''}
+$('set').innerHTML=[['bank','Bankroll $'],['risk','Max risk %'],['maxStake','Max stake $'],['minEdge','Min edge points'],['dayLoss','Max daily loss %']].map(([k,n])=>`<label>${n} <input type="number" min="0" data-k="${k}" value="${S[k]}"></label>`).join('')+`<label><input type="checkbox" data-k="combined" style="width:auto" ${S.combined?'checked':''}> Allow combined exposure above max risk</label>`;
+$('set').onchange=e=>{const i=e.target;S[i.dataset.k]=i.type=='checkbox'?i.checked:Math.max(0,+i.value);save('set',S)};
+$('snd').onclick=e=>{sound=!sound;ac??=new AudioContext();if(sound&&window.Notification)Notification.requestPermission();e.target.textContent='Sound: '+(sound?'on':'off')};
+$('unlock').onclick=()=>{locked=false;save('lock',false);L.resetAt=now();save('ledger',L)};
+document.onclick=e=>{const tf=e.target.dataset.copy;if(tf&&sig[tf])navigator.clipboard.writeText(ticket(M[tf],sig[tf]))};
+$('csv').onclick=()=>{const k=['at','slug','side','price','p','stake','shares','result','pl'],a=document.createElement('a');a.href=URL.createObjectURL(new Blob([[k.join(),...L.trades.map(t=>k.map(n=>n=='at'?new Date(t.at).toISOString():t[n]??'').join())].join('\n')],{type:'text/csv'}));a.download='btc-paper-trades.csv';a.click()};
+$('wipe').onclick=()=>{if(confirm('Erase the paper ledger?')){L={trades:[],wins:{},results:[],resetAt:0};save('ledger',L);stats()}};
+locked=load('lock',false);setInterval(loop,1000);setInterval(settle,15000);stats();loop();
+</script></body></html>
