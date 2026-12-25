@@ -20,6 +20,8 @@ from datetime import datetime, timezone
 DAYS = 14
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "weights.json")
+CACHE = os.path.join(ROOT, "learn", "poly_cache.json")
+SNAPS = {300: (240, 180, 120, 60), 900: (720, 480, 240, 120, 60)}
 W0 = [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 
 def clamp(x, a, b): return max(a, min(b, x))
@@ -81,20 +83,87 @@ def chart_adj(times, C, idx, price, sg, elapsed):
              math.tanh(vwap_dist) + math.tanh(mom5)) / 4
     return clamp(.05 * elapsed * chart, -.035, .035)
 
-def build_samples(C):
+
+def http_json(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "wolf-btc-learner/1.0"})
+    for attempt in range(3):
+        try: return json.loads(urllib.request.urlopen(req, timeout=20).read())
+        except Exception:
+            if attempt == 2: raise
+            time.sleep(1.5 * (attempt + 1))
+
+def fetch_poly_window(tf, start):
+    slug = f"btc-updown-{tf//60}m-{start}"
+    e = http_json(f"https://gamma-api.polymarket.com/events/slug/{slug}")
+    k = e["markets"][0]; meta = e.get("eventMetadata") or {}
+    if not k.get("closed") or not meta.get("priceToBeat"): return None
+    prices = json.loads(k["outcomePrices"]); outcomes = json.loads(k["outcomes"])
+    y = 1 if outcomes[prices.index(max(prices))] == "Up" else 0
+    # market price of Up at each snapshot from actual trades (last trade at/before)
+    trades, cursor = [], None
+    for _ in range(8):
+        url = f"https://data-api.polymarket.com/v2/trades?condition={k['conditionId']}&limit=1000"
+        if cursor: url += f"&cursor={cursor}"
+        d = http_json(url); rows = d.get("data", [])
+        trades += [(r["timestamp"], r["outcome_index"], r["price"]) for r in rows]
+        cursor = (d.get("pagination") or {}).get("next_cursor")
+        if not rows or min(r["timestamp"] for r in rows) <= start or not cursor: break
+        time.sleep(0.05)
+    trades.sort()
+    mkt = {}
+    for left in SNAPS[tf]:
+        snap_t = start + tf - left
+        prior = [t for t in trades if t[0] <= snap_t]
+        if prior:
+            _ts, oi, pr = prior[-1]
+            mkt[str(left)] = round(pr if oi == 0 else 1 - pr, 4)
+    return {"tf": tf, "start": start, "K": meta["priceToBeat"],
+            "final": meta.get("finalPrice"), "y": y, "mkt": mkt}
+
+def update_poly_cache():
+    cache = {}
+    if os.path.exists(CACHE):
+        try: cache = json.load(open(CACHE))
+        except Exception: cache = {}
+    now = int(time.time()); cap = int(os.environ.get("POLY_FETCH_CAP", "400"))
+    missing = []
+    for tf in (300, 900):
+        start = (now - DAYS * 86400) // tf * tf
+        while start + tf < now - 180:
+            slug = f"btc-updown-{tf//60}m-{start}"
+            if slug not in cache: missing.append((start, tf, slug))
+            start += tf
+    missing.sort(reverse=True)  # newest first: most relevant, backfill over time
+    fetched = 0
+    from concurrent.futures import ThreadPoolExecutor
+    def job(item):
+        start, tf, slug = item
+        try: return slug, fetch_poly_window(tf, start)
+        except Exception as ex: print("poly fetch failed", slug, ex); return slug, None
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        for slug, w in ex.map(job, missing[:cap]):
+            if w: cache[slug] = w; fetched += 1
+    cutoff = now - DAYS * 86400 - 3600
+    cache = {k: v for k, v in cache.items() if v["start"] >= cutoff}
+    with open(CACHE, "w") as fh: json.dump(cache, fh)
+    print(f"poly cache: {len(cache)} windows ({fetched} fetched this run, {max(0,len(missing)-cap)} still missing)")
+    return cache
+
+def build_samples(C, poly=None):
     times = sorted(C)
     pos = {t: i for i, t in enumerate(times)}
     samples, n_win = [], 0
     now = int(time.time())
-    for tf, snaps in ((300, (240, 180, 120, 60)), (900, (720, 480, 240, 120, 60))):
+    for tf, snaps in SNAPS.items():
         prev_y = None
         start = (now - DAYS * 86400) // tf * tf
         while start + tf < now - 120:
             prev_c, last_c = C.get(start - 60), C.get(start + tf - 60)
+            pw = (poly or {}).get(f"btc-updown-{tf//60}m-{start}")
             if prev_c and last_c:
-                K = (prev_c["lo"] + prev_c["hi"] + prev_c["c"]) / 3
+                K = pw["K"] if pw else (prev_c["lo"] + prev_c["hi"] + prev_c["c"]) / 3
                 final = (last_c["lo"] + last_c["hi"] + last_c["c"]) / 3
-                y = 1 if final >= K else 0
+                y = pw["y"] if pw else (1 if final >= K else 0)
                 made = False
                 for left in snaps:
                     snap_t = start + tf - left
@@ -109,7 +178,8 @@ def build_samples(C):
                     ret1 = math.log(price / C[times[idx - 1]]["c"]) / (sg * math.sqrt(60)) if idx >= 1 else 0
                     mom = clamp(ret1 / 2, -1, 1) * .01
                     raw = clamp(.5 + (clamp(base + mom, 0, 1) - .5) * .85 + cadj, .02, .98)
-                    f = [1, logit(raw), 0, cadj * 20, mom * 20, 0,
+                    mkt = pw['mkt'].get(str(left)) if pw else None
+                    f = [1, logit(raw), ((mkt - raw) * 4 if mkt is not None else 0), cadj * 20, mom * 20, 0,
                          (0.5 if prev_y else -0.5) if prev_y is not None else 0,
                          0.5 if tf == 900 else -0.5, elapsed - .5,
                          clamp(math.log(sg/2e-5),-1.5,1.5),
@@ -158,7 +228,8 @@ def train(samples):
 
 def main():
     C = fetch_candles(DAYS)
-    samples, n_win = build_samples(C)
+    poly = update_poly_cache()
+    samples, n_win = build_samples(C, poly)
     if len(samples) < 500:
         print(f"too few samples: {len(samples)}"); return
     # honest split: fit first 70% by time order, score last 30%
@@ -172,7 +243,7 @@ def main():
     w = train(samples)
     out = {
         "updated": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "days": DAYS, "nWin": n_win, "n": len(samples),
+        "days": DAYS, "nWin": n_win, "n": len(samples), "polyWin": len(poly),
         "w": [round(v, 5) for v in w],
         "holdoutBrierRaw": round(b_raw, 5),
         "holdoutBrierLearned": round(b_learn, 5),
