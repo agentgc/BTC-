@@ -9,7 +9,7 @@ section{background:#162a40;border-radius:8px;padding:12px;min-width:0}.v{font-si
 input{width:80px;background:#0d1b2a;color:inherit;border:1px solid #47627e;padding:4px}label{display:inline-block;margin:4px 12px 4px 0}.warn{background:#5a3b12;padding:8px;border-radius:6px;margin:8px 0}small{color:#a9bcd0}
 </style></head><body>
 <h1>BTC 5M / 15M Predictor</h1>
-<div class="warn">Paper-trading tool. polymarket.com blocks new positions from the United States. The model is unproven, and a BUY call is not financial advice. Settlement uses Chainlink's 60-second TWAP, but Polymarket's public Chainlink stream now needs an API key, so this page estimates the reference price from Coinbase, Kraken and Bitstamp and labels estimated strikes. Estimated-strike signals need 2 extra points of edge. V2 rules: one open paper bet at a time, no bets under 40¢ or over 85¢, stronger probability shrinkage, and simulated early cash-out at an 88¢ bid or stop-out if the bid halves.</div>
+<div class="warn">Paper-trading tool. polymarket.com blocks new positions from the United States. The model is unproven, and a BUY call is not financial advice. Settlement uses Chainlink's 60-second TWAP, but Polymarket's public Chainlink stream now needs an API key, so this page estimates the reference price from Coinbase, Kraken and Bitstamp and labels estimated strikes. Estimated-strike signals need 2 extra points of edge. V2 rules: one open paper bet at a time, no bets under 40¢ or over 85¢, stronger probability shrinkage, simulated early cash-out at an 88¢ bid or stop-out if the bid halves, and confidence sizing: base stake is half the max stake, doubling to the max stake when edge is 10 points or more.</div>
 <div id="blocked" class="warn" hidden><b>Live data is blocked here.</b> A file preview can’t connect to price feeds. Deploy this file and open the web address in Safari or Chrome.</div><div id="top"></div><div id="feeds"></div>
 <div class="grid"><section id="c300"></section><section id="c900"></section></div>
 <section style="margin-top:14px"><h2>Settings</h2><div id="set"></div><button id="snd">Sound: off</button><button id="unlock">Reset daily loss lock</button></section>
@@ -92,6 +92,7 @@ function evaluate(m,x){m.raw=null;const no=why=>({no:why});if(load('lock',false)
  let max=c.q.ask;for(let a=c.q.ask;a<.99;a+=.001)if(c.p-a-fee(a,m.rate)>=need)max=a;max=Math.floor(max*100+1e-6)/100;max=Math.max(max,c.q.ask);
  m.raw=c.edge;m.rawSide=c.side;const cost=c.q.ask+fee(c.q.ask,m.rate),cap=S.bank*S.risk/100;let stake=Math.min(S.bank*(c.p-cost)/(1-cost)/4,cap,S.maxStake);
  if(!S.combined)stake=Math.min(stake,cap-L.trades.filter(t=>!t.result&&t.tf!=m.tf&&t.end>now()/1000).reduce((a,t)=>a+t.stake,0));
+ stake=Math.min(stake,c.edge>=.10?S.maxStake:Math.max(5,S.maxStake/2));
  stake=Math.floor(stake);if(stake<1)return no('No stake left: your risk limit is under $1 or the other, correlated window is using it.');
  return{...c,max,cost,stake,shares:stake/cost,grade:c.edge>=.1&&x.official?'A':c.edge>=.07?'B':'C'}}
 function signal(m,x){let s=sig[m.tf];const e=evaluate(m,x);
