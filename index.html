@@ -127,7 +127,8 @@ function wolfHtml(m,x){if(x.up==null||!x.proj)return `<div class="wolf"><h3>🐺
 
 /* settlement and display */
 function exits(){let changed=false;for(const t of L.trades){if(t.result||t.end<=now()/1000)continue;const m=M[t.tf];if(!m||m.slug!=t.slug||m.rate==null)continue;const q=quote(m,t.side);if(!q)continue;const left=t.end-now()/1000,age=(now()-t.at)/1000;
-  const take=q.bid>=.88&&left>15,stop=q.bid<=t.price/2&&left>60&&age>30;if(!take&&!stop)continue;
+  t.peak=Math.max(t.peak||0,q.bid);const profit=t.shares*(q.bid-fee(q.bid,m.rate))-t.stake;
+  const take=left>15&&(q.bid>=.88||(profit>=5&&q.bid>=.75)||(profit>=5&&q.bid<=t.peak-.10)),stop=q.bid<=t.price/2&&left>60&&age>30;if(!take&&!stop)continue;
   t.result=take?'Cashed out':'Stopped out';t.exitPrice=q.bid;t.pl=t.shares*(q.bid-fee(q.bid,m.rate))-t.stake;changed=true}
  if(changed){save('ledger',L);stats()}}
 async function settle(){const open=new Set([...L.trades.filter(t=>!t.result).map(t=>t.slug),...Object.keys(L.wins).filter(k=>!L.wins[k].result)]);
