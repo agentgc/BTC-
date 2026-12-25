@@ -18,7 +18,7 @@ section{background:#162a40;border-radius:8px;padding:12px;min-width:0}.v{font-si
 <script>
 const $=i=>document.getElementById(i),now=()=>Date.now(),clamp=(x,a,b)=>Math.max(a,Math.min(b,x));
 const load=(k,d)=>{try{return JSON.parse(localStorage.getItem(k))??d}catch{return d}},save=(k,v)=>{try{localStorage.setItem(k,JSON.stringify(v))}catch{}};
-let S=Object.assign({bank:100,risk:2,maxStake:5,minEdge:7,dayLoss:10,combined:false},load('set',{}));
+const CONTEST=location.search.includes('contest=1');let S=Object.assign({bank:100,risk:2,maxStake:5,minEdge:7,dayLoss:10,combined:false},load('set',{}));if(CONTEST)Object.assign(S,{bank:50,risk:100,maxStake:20,minEdge:3,dayLoss:100});
 let L=Object.assign({trades:[],wins:{},results:[],shadow:[],resetAt:0},load('ledger',{}));L.shadow??=[];
 const F={coinbase:{},kraken:{},bitstamp:{}},med=[],flow=[],M={},sig={},W={},alerted={};let sound=false,ac,seed=null,locked=false,hist=[];
 const money=x=>x==null?'n/a':'$'+x.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2}),pct=x=>(x*100).toFixed(1)+'%',cents=x=>x==null?'n/a':+(x*100).toFixed(1)+'¢';
@@ -104,7 +104,7 @@ function evaluate(m,x){m.raw=null;const no=why=>({no:why});if(load('lock',false)
  let max=c.q.ask;for(let a=c.q.ask;a<.99;a+=.001)if(c.p-a-fee(a,m.rate)>=need)max=a;max=Math.floor(max*100+1e-6)/100;max=Math.max(max,c.q.ask);
  m.raw=c.edge;m.rawSide=c.side;const cost=c.q.ask+fee(c.q.ask,m.rate),cap=S.bank*S.risk/100;let stake=Math.min(S.bank*(c.p-cost)/(1-cost)/4,cap,S.maxStake);
  if(!S.combined)stake=Math.min(stake,cap-L.trades.filter(t=>!t.result&&t.tf!=m.tf&&t.end>now()/1000).reduce((a,t)=>a+t.stake,0));
- stake=Math.min(stake,c.edge>=.10?S.maxStake:(S.maxStake>=20?10:5));
+ stake=CONTEST?(c.edge>=.08?20:10):Math.min(stake,c.edge>=.10?S.maxStake:(S.maxStake>=20?10:5));
  stake=Math.floor(stake);if(stake<1)return no('No stake left: your risk limit is under $1 or the other, correlated window is using it.');
  return{...c,max,cost,stake,shares:stake/cost,grade:c.edge>=.1&&x.official?'A':c.edge>=.07?'B':'C'}}
 function signal(m,x){let s=sig[m.tf];const e=evaluate(m,x);
