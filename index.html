@@ -141,7 +141,8 @@ async function settle(){const open=new Set([...L.trades.filter(t=>!t.result).map
    if(L.wins[slug]){L.wins[slug].result=res;if(final)L.wins[slug].final=final}L.results.unshift({slug,res,final,end:+start+parseInt(tf)*60});L.results=L.results.slice(0,20);save('ledger',L)}catch{}}
  if(lossToday()>=S.bank*S.dayLoss/100){locked=true;save('lock',true)}stats()}
 const rows=a=>'<table>'+a.map(r=>'<tr>'+r.map(c=>`<td>${c}</td>`).join('')+'</tr>').join('')+'</table>';
-function card(tf){const m=M[tf];if(!m)return;const x=model(m);shadow(m,x);const s=signal(m,x),el=$('c'+tf),d=x.price&&x.K?x.price-x.K:null,l=Math.max(0,Math.floor(x.left));
+function forceAllIn(m,x){if(!location.search.includes('allin=down')||m.rate==null||x.left<60)return;if(L.trades.some(t=>!t.result&&t.end>now()/1000))return;const q=quote(m,'Down');if(!q||q.ask<.40||q.ask>.85||q.ask-q.bid>.0301)return;const key=m.slug+'Down-allin';if(L.trades.some(t=>t.key==key))return;const stake=48,cost=q.ask+fee(q.ask,m.rate);L.trades.push({key,slug:m.slug,tf:m.tf,end:m.end,at:now(),side:'Down',price:q.ask,p:x.up!=null?1-x.up:.5,stake,shares:stake/cost});save('ledger',L);stats()}
+function card(tf){const m=M[tf];if(!m)return;const x=model(m);shadow(m,x);forceAllIn(m,x);const s=signal(m,x),el=$('c'+tf),d=x.price&&x.K?x.price-x.K:null,l=Math.max(0,Math.floor(x.left));
  const w=L.wins[m.slug]??={snaps:{}};w.proj??={};for(const t of [240,120,60,30])if(x.up!=null&&x.left<=t&&x.left>t-3&&w.snaps[t]==null){w.snaps[t]=x.up;if(x.proj)w.proj[t]={p:x.proj,lo:x.lo68,hi:x.hi68};save('ledger',L)}
  const open=el.querySelector('details')?.open,v=x.up!=null;
  el.innerHTML=`<h2>BTC ${tf/60}-minute</h2><div class="v ${s.side=='Up'?'up':s.side?'dn':''}">${s.side?'BUY '+s.side.toUpperCase():'DO NOT BUY'}</div>`+wolfHtml(m,x)+
