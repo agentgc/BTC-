@@ -123,7 +123,9 @@ const logit=p=>Math.log(clamp(p,.02,.98)/(1-clamp(p,.02,.98))),sigmoid=z=>1/(1+M
 function featVec(m,x){const q=quote(m,'Up'),mkt=q?(q.bid+q.ask)/2:null,raw=x.rawUp??x.up;
  const prev=L.results.find(r=>r.slug.split('-')[2]==(m.tf/60)+'m');
  return[1,logit(raw),mkt==null?0:(mkt-raw)*4,(x.chartAdj||0)*20,(x.mom||0)*20,(x.of||0)*20,prev?(prev.res=='Up'?.5:-.5):0,m.tf==900?.5:-.5,clamp(1-x.left/m.tf,0,1)-.5]}
-let learnCache={at:0,n:0,nWin:0,w:null};
+let learnCache={at:0,n:0,nWin:0,w:null},serverLearn=null;
+function loadServerLearn(){fetch('weights.json?t='+Math.floor(now()/3600000)).then(r=>r.ok?r.json():null).then(d=>{if(d&&Array.isArray(d.w)&&d.w.length==9)serverLearn=d}).catch(()=>{})}
+loadServerLearn();setInterval(loadServerLearn,3600000);
 function trainLearn(){if(now()-learnCache.at<60000)return learnCache;
  const S2=[];let nWin=0;for(const w of Object.values(L.wins).slice(-300)){if(!w.result||!w.feat)continue;const f=Object.values(w.feat);if(!f.length)continue;nWin++;for(const v of f)if(Array.isArray(v)&&v.length==9)S2.push({f:v,y:+(w.result=='Up')})}
  if(S2.length<12){learnCache={at:now(),n:S2.length,nWin,w:null};return learnCache}
@@ -132,7 +134,7 @@ function trainLearn(){if(now()-learnCache.at<60000)return learnCache;
   for(const s2 of S2){const z=w.reduce((a,v,i)=>a+v*s2.f[i],0),e=(sigmoid(z)-s2.y)/S2.length;for(let i=0;i<9;i++)g[i]+=e*s2.f[i]}
   for(let i=0;i<9;i++)w[i]-=.8*g[i]}
  learnCache={at:now(),n:S2.length,nWin,w};return learnCache}
-function applyLearn(m,x){x.rawUp=x.up;if(x.up==null)return;const t=trainLearn();x.learn=t;
+function applyLearn(m,x){x.rawUp=x.up;if(x.up==null)return;const local=trainLearn(),t=serverLearn&&serverLearn.nWin>(local.nWin||0)?{...serverLearn,server:true}:local;x.learn=t;
  if(!t.w)return;const lp=sigmoid(t.w.reduce((a,v,i)=>a+v*featVec(m,x)[i],0)),a=Math.min(.7,t.nWin/(t.nWin+60));
  x.learnP=lp;x.learnA=a;x.up=clamp(x.rawUp+clamp(a*(lp-x.rawUp),-.08,.08),.02,.98)}
 
@@ -141,7 +143,7 @@ function wolfHtml(m,x){if(x.up==null||!x.proj)return `<div class="wolf"><h3>🐺
  const q=quote(m,'Up'),qd=quote(m,'Down'),mkt=q?(q.bid+q.ask)/2:null,edgeOf=(qq,pp)=>qq&&m.rate!=null?pp-qq.ask-fee(qq.ask,m.rate):null,eUp=edgeOf(q,x.up),eDn=edgeOf(qd,1-x.up),need=(S.minEdge+(x.official?0:2))/100,fmtEdge=e=>e==null?'n/a':((e>=0?'+':'')+(e*100).toFixed(1)+' pts (need +'+(need*100).toFixed(0)+')'),quality=x.feeds<2||(x.feedSpread!=null&&x.feedSpread>.002)?'<span class="badge bad">data warning</span>':x.official?'<span class="badge good">official strike</span>':'<span class="badge">estimated strike</span>';
  return `<div class="wolf"><h3>🐺 Wolf's Prediction: ${side.toUpperCase()} <small>(${strength}, ${pct(p)})</small>${quality}</h3>`+
  `<div class="proj">Projected to end at ${money(x.proj)}</div><canvas class="pxchart" data-tf="${m.tf}"></canvas><div class="legend">BTC price (last ${m.tf==300?20:60} min) · <span style="color:#ffb84d">- - price to beat</span> · <span style="color:#5ee0a0">● projected end</span> · shaded = 68% range</div>`+
- rows([['Price to beat',money(x.K)],['Projected finish vs beat',(x.proj>=x.K?'+':'−')+money(Math.abs(x.proj-x.K))],['Likely range (68%)',money(x.lo68)+' – '+money(x.hi68)],['Wider range (90%)',money(x.lo90)+' – '+money(x.hi90)],['Wolf P(Up)',pct(x.up)],['Market implied P(Up)',mkt==null?'n/a':pct(mkt)],['Wolf vs market',mkt==null?'n/a':((x.up-mkt>=0?'+':'')+((x.up-mkt)*100).toFixed(1)+' pts')],['Chart signal (backtested)',x.chart==null?'loading history':((x.chartAdj>=0?'+':'')+(x.chartAdj*100).toFixed(1)+' pts to P(Up)')],['BUY UP edge',fmtEdge(eUp)],['BUY DOWN edge',fmtEdge(eDn)],['AI learning',x.learn?.w?x.learn.nWin+' settled windows · learned P(Up) '+pct(x.learnP)+' · blend '+pct(x.learnA):'collecting settled windows ('+(x.learn?.nWin||0)+' so far, needs ~15+ to start blending)']])+
+ rows([['Price to beat',money(x.K)],['Projected finish vs beat',(x.proj>=x.K?'+':'−')+money(Math.abs(x.proj-x.K))],['Likely range (68%)',money(x.lo68)+' – '+money(x.hi68)],['Wider range (90%)',money(x.lo90)+' – '+money(x.hi90)],['Wolf P(Up)',pct(x.up)],['Market implied P(Up)',mkt==null?'n/a':pct(mkt)],['Wolf vs market',mkt==null?'n/a':((x.up-mkt>=0?'+':'')+((x.up-mkt)*100).toFixed(1)+' pts')],['Chart signal (backtested)',x.chart==null?'loading history':((x.chartAdj>=0?'+':'')+(x.chartAdj*100).toFixed(1)+' pts to P(Up)')],['BUY UP edge',fmtEdge(eUp)],['BUY DOWN edge',fmtEdge(eDn)],['AI learning',x.learn?.w?(x.learn.server?'server · ':'')+x.learn.nWin.toLocaleString()+' settled windows · learned P(Up) '+pct(x.learnP)+' · blend '+pct(x.learnA):'collecting settled windows ('+(x.learn?.nWin||0)+' so far, needs ~15+ to start blending)']])+
  `<small>Projected end is the model's expected settlement (60s TWAP) price from current BTC, time left, and recent volatility — no outside source knows the closing price. The range is the honest part: the wider it is, the less certain the call.</small></div>`}
 
 /* settlement and display */
