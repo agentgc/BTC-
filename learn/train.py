@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 DAYS = 14
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "weights.json")
-W0 = [0, 1, 0, 0, 0, 0, 0, 0, 0]
+W0 = [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 
 def clamp(x, a, b): return max(a, min(b, x))
 def Phi(z): return 0.5 * (1 + math.erf(z / math.sqrt(2)))
@@ -111,7 +111,12 @@ def build_samples(C):
                     raw = clamp(.5 + (clamp(base + mom, 0, 1) - .5) * .85 + cadj, .02, .98)
                     f = [1, logit(raw), 0, cadj * 20, mom * 20, 0,
                          (0.5 if prev_y else -0.5) if prev_y is not None else 0,
-                         0.5 if tf == 900 else -0.5, elapsed - .5]
+                         0.5 if tf == 900 else -0.5, elapsed - .5,
+                         clamp(math.log(sg/2e-5),-1.5,1.5),
+                         math.sin(2*math.pi*((snap_t//3600)%24)/24),
+                         math.cos(2*math.pi*((snap_t//3600)%24)/24),
+                         clamp(math.log(price/K)/(sg*math.sqrt(left)),-3,3)/3,
+                         logit(raw)*(elapsed-.5)]
                     samples.append((f, y, raw)); made = True
                 if made: n_win += 1
                 prev_y = y
@@ -135,15 +140,15 @@ def train(samples):
     # IRLS logistic regression, ridge toward prior W0
     w = W0[:]; lam = 30.0  # strong prior; thousands of samples overcome it where real
     for _ in range(30):
-        A = [[0.0] * 9 for _ in range(9)]; b = [0.0] * 9
+        A = [[0.0] * len(W0) for _ in range(len(W0))]; b = [0.0] * len(W0)
         for f, y, _raw in samples:
             p = sigmoid(sum(wi * fi for wi, fi in zip(w, f)))
             q = max(p * (1 - p), 1e-6)
             z = sum(wi * fi for wi, fi in zip(w, f)) + (y - p) / q
-            for i in range(9):
+            for i in range(len(W0)):
                 b[i] += q * f[i] * z
-                for j in range(9): A[i][j] += q * f[i] * f[j]
-        for i in range(9):
+                for j in range(len(W0)): A[i][j] += q * f[i] * f[j]
+        for i in range(len(W0)):
             A[i][i] += lam; b[i] += lam * W0[i]
         w_new = solve(A, b)
         if max(abs(a - b_) for a, b_ in zip(w_new, w)) < 1e-7:
@@ -171,8 +176,7 @@ def main():
         "w": [round(v, 5) for v in w],
         "holdoutBrierRaw": round(b_raw, 5),
         "holdoutBrierLearned": round(b_learn, 5),
-        "features": ["bias", "logit(rawP)", "market-rawP", "chartAdj", "mom",
-                     "flow", "prevResult", "tf", "elapsed"],
+        "features": ["bias","logit(rawP)","market-rawP","chartAdj","mom","flow","prevResult","tf","elapsed","logVol","hourSin","hourCos","zDist","logitXelapsed"],
     }
     old = None
     if os.path.exists(OUT):

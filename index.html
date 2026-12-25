@@ -122,17 +122,17 @@ const ticket=(m,s)=>`BTC ${m.tf/60}-Minute, ${tm(m.start,'America/Chicago')}–$
 const logit=p=>Math.log(clamp(p,.02,.98)/(1-clamp(p,.02,.98))),sigmoid=z=>1/(1+Math.exp(-clamp(z,-8,8)));
 function featVec(m,x){const q=quote(m,'Up'),mkt=q?(q.bid+q.ask)/2:null,raw=x.rawUp??x.up;
  const prev=L.results.find(r=>r.slug.split('-')[2]==(m.tf/60)+'m');
- return[1,logit(raw),mkt==null?0:(mkt-raw)*4,(x.chartAdj||0)*20,(x.mom||0)*20,(x.of||0)*20,prev?(prev.res=='Up'?.5:-.5):0,m.tf==900?.5:-.5,clamp(1-x.left/m.tf,0,1)-.5]}
+ const sg=(x.s15&&x.s60?Math.max(x.s15,x.s60):x.s60||x.s15||2e-5),el=clamp(1-x.left/m.tf,0,1),hr=new Date().getUTCHours();return[1,logit(raw),mkt==null?0:(mkt-raw)*4,(x.chartAdj||0)*20,(x.mom||0)*20,(x.of||0)*20,prev?(prev.res=='Up'?.5:-.5):0,m.tf==900?.5:-.5,el-.5,clamp(Math.log(sg/2e-5),-1.5,1.5),Math.sin(2*Math.PI*hr/24),Math.cos(2*Math.PI*hr/24),x.price&&x.K?clamp(Math.log(x.price/x.K)/(sg*Math.sqrt(Math.max(x.left,1))),-3,3)/3:0,logit(raw)*(el-.5)]}
 let learnCache={at:0,n:0,nWin:0,w:null},serverLearn=null;
-function loadServerLearn(){fetch('weights.json?t='+Math.floor(now()/3600000)).then(r=>r.ok?r.json():null).then(d=>{if(d&&Array.isArray(d.w)&&d.w.length==9)serverLearn=d}).catch(()=>{})}
+function loadServerLearn(){fetch('weights.json?t='+Math.floor(now()/3600000)).then(r=>r.ok?r.json():null).then(d=>{if(d&&Array.isArray(d.w)&&d.w.length==14)serverLearn=d}).catch(()=>{})}
 loadServerLearn();setInterval(loadServerLearn,3600000);
 function trainLearn(){if(now()-learnCache.at<60000)return learnCache;
- const S2=[];let nWin=0;for(const w of Object.values(L.wins).slice(-300)){if(!w.result||!w.feat)continue;const f=Object.values(w.feat);if(!f.length)continue;nWin++;for(const v of f)if(Array.isArray(v)&&v.length==9)S2.push({f:v,y:+(w.result=='Up')})}
+ const S2=[];let nWin=0;for(const w of Object.values(L.wins).slice(-300)){if(!w.result||!w.feat)continue;const f=Object.values(w.feat);if(!f.length)continue;nWin++;for(const v of f)if(Array.isArray(v)&&v.length==14)S2.push({f:v,y:+(w.result=='Up')})}
  if(S2.length<12){learnCache={at:now(),n:S2.length,nWin,w:null};return learnCache}
- const w0=[0,1,0,0,0,0,0,0,0],w=[...w0],reg=.01;
+ const w0=[0,1,0,0,0,0,0,0,0,0,0,0,0,0],w=[...w0],reg=.01;
  for(let it=0;it<1500;it++){const g=w.map((v,i)=>reg*(v-w0[i]));
-  for(const s2 of S2){const z=w.reduce((a,v,i)=>a+v*s2.f[i],0),e=(sigmoid(z)-s2.y)/S2.length;for(let i=0;i<9;i++)g[i]+=e*s2.f[i]}
-  for(let i=0;i<9;i++)w[i]-=.8*g[i]}
+  for(const s2 of S2){const z=w.reduce((a,v,i)=>a+v*s2.f[i],0),e=(sigmoid(z)-s2.y)/S2.length;for(let i=0;i<14;i++)g[i]+=e*s2.f[i]}
+  for(let i=0;i<14;i++)w[i]-=.8*g[i]}
  learnCache={at:now(),n:S2.length,nWin,w};return learnCache}
 function applyLearn(m,x){x.rawUp=x.up;if(x.up==null)return;const local=trainLearn(),t=serverLearn&&serverLearn.nWin>(local.nWin||0)?{...serverLearn,server:true}:local;x.learn=t;
  if(!t.w)return;const lp=sigmoid(t.w.reduce((a,v,i)=>a+v*featVec(m,x)[i],0)),a=Math.min(.7,t.nWin/(t.nWin+60));

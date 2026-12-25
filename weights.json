@@ -1,21 +1,26 @@
 {
- "updated": "2026-12-25T02:36:00Z",
+ "updated": "2026-12-25T03:11:38Z",
  "days": 14,
  "nWin": 5340,
  "n": 22695,
  "w": [
-  -0.04123,
-  1.61729,
+  0.26194,
+  1.50683,
   0.0,
-  -0.1206,
-  -0.40023,
+  -0.23602,
+  -0.10586,
   0.0,
-  -0.0914,
-  -0.05774,
-  -0.03184
+  -0.07666,
+  -0.06281,
+  -0.04603,
+  -0.22915,
+  -0.07085,
+  0.03249,
+  0.27928,
+  0.8331
  ],
- "holdoutBrierRaw": 0.12802,
- "holdoutBrierLearned": 0.12406,
+ "holdoutBrierRaw": 0.12805,
+ "holdoutBrierLearned": 0.12373,
  "features": [
   "bias",
   "logit(rawP)",
@@ -25,6 +30,11 @@
   "flow",
   "prevResult",
   "tf",
-  "elapsed"
+  "elapsed",
+  "logVol",
+  "hourSin",
+  "hourCos",
+  "zDist",
+  "logitXelapsed"
  ]
 }
