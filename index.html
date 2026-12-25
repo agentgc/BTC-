@@ -104,7 +104,7 @@ function evaluate(m,x){m.raw=null;const no=why=>({no:why});if(load('lock',false)
  let max=c.q.ask;for(let a=c.q.ask;a<.99;a+=.001)if(c.p-a-fee(a,m.rate)>=need)max=a;max=Math.floor(max*100+1e-6)/100;max=Math.max(max,c.q.ask);
  m.raw=c.edge;m.rawSide=c.side;const cost=c.q.ask+fee(c.q.ask,m.rate),cap=S.bank*S.risk/100;let stake=Math.min(S.bank*(c.p-cost)/(1-cost)/4,cap,S.maxStake);
  if(!S.combined)stake=Math.min(stake,cap-L.trades.filter(t=>!t.result&&t.tf!=m.tf&&t.end>now()/1000).reduce((a,t)=>a+t.stake,0));
- stake=Math.min(stake,c.edge>=.10?S.maxStake:Math.max(5,S.maxStake/2));
+ stake=Math.min(stake,c.edge>=.10?S.maxStake:(S.maxStake>=20?S.maxStake/2:5));
  stake=Math.floor(stake);if(stake<1)return no('No stake left: your risk limit is under $1 or the other, correlated window is using it.');
  return{...c,max,cost,stake,shares:stake/cost,grade:c.edge>=.1&&x.official?'A':c.edge>=.07?'B':'C'}}
 function signal(m,x){let s=sig[m.tf];const e=evaluate(m,x);
