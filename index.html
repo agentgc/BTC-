@@ -117,12 +117,31 @@ function signal(m,x){let s=sig[m.tf];const e=evaluate(m,x);
 const ticket=(m,s)=>`BTC ${m.tf/60}-Minute, ${tm(m.start,'America/Chicago')}–${tm(m.end,'America/Chicago')} CT\nBuy ${s.side} at ${cents(s.q.ask)} or less. Do not chase above ${cents(s.max)}.\nStake $${s.stake} = about ${s.shares.toFixed(1)} shares\nIf it wins: payout ${money(s.shares)}, profit ${money(s.shares-s.stake)}. If it loses: you lose ${money(s.stake)}.`;
 
 
+
+/* self-learning calibration layer: logistic regression on settled windows, retrained in-browser */
+const logit=p=>Math.log(clamp(p,.02,.98)/(1-clamp(p,.02,.98))),sigmoid=z=>1/(1+Math.exp(-clamp(z,-8,8)));
+function featVec(m,x){const q=quote(m,'Up'),mkt=q?(q.bid+q.ask)/2:null,raw=x.rawUp??x.up;
+ const prev=L.results.find(r=>r.slug.split('-')[2]==(m.tf/60)+'m');
+ return[1,logit(raw),mkt==null?0:(mkt-raw)*4,(x.chartAdj||0)*20,(x.mom||0)*20,(x.of||0)*20,prev?(prev.res=='Up'?.5:-.5):0,m.tf==900?.5:-.5,clamp(1-x.left/m.tf,0,1)-.5]}
+let learnCache={at:0,n:0,nWin:0,w:null};
+function trainLearn(){if(now()-learnCache.at<60000)return learnCache;
+ const S2=[];let nWin=0;for(const w of Object.values(L.wins).slice(-300)){if(!w.result||!w.feat)continue;const f=Object.values(w.feat);if(!f.length)continue;nWin++;for(const v of f)if(Array.isArray(v)&&v.length==9)S2.push({f:v,y:+(w.result=='Up')})}
+ if(S2.length<12){learnCache={at:now(),n:S2.length,nWin,w:null};return learnCache}
+ const w0=[0,1,0,0,0,0,0,0,0],w=[...w0],reg=.01;
+ for(let it=0;it<1500;it++){const g=w.map((v,i)=>reg*(v-w0[i]));
+  for(const s2 of S2){const z=w.reduce((a,v,i)=>a+v*s2.f[i],0),e=(sigmoid(z)-s2.y)/S2.length;for(let i=0;i<9;i++)g[i]+=e*s2.f[i]}
+  for(let i=0;i<9;i++)w[i]-=.8*g[i]}
+ learnCache={at:now(),n:S2.length,nWin,w};return learnCache}
+function applyLearn(m,x){x.rawUp=x.up;if(x.up==null)return;const t=trainLearn();x.learn=t;
+ if(!t.w)return;const lp=sigmoid(t.w.reduce((a,v,i)=>a+v*featVec(m,x)[i],0)),a=Math.min(.7,t.nWin/(t.nWin+60));
+ x.learnP=lp;x.learnA=a;x.up=clamp(x.rawUp+clamp(a*(lp-x.rawUp),-.08,.08),.02,.98)}
+
 function wolfHtml(m,x){if(x.up==null||!x.proj)return `<div class="wolf"><h3>🐺 Wolf's Prediction</h3><p>No call yet — waiting for a price to beat, fresh feeds, and volatility data.</p></div>`;
  W[m.tf]={K:x.K,proj:x.proj,lo:x.lo68,hi:x.hi68,start:m.start,end:m.end,up:x.up};const side=x.up>=.5?'Up':'Down',p=Math.max(x.up,1-x.up),strength=p>=.65?'Strong':p>=.57?'Lean':'Toss-up';
  const q=quote(m,'Up'),qd=quote(m,'Down'),mkt=q?(q.bid+q.ask)/2:null,edgeOf=(qq,pp)=>qq&&m.rate!=null?pp-qq.ask-fee(qq.ask,m.rate):null,eUp=edgeOf(q,x.up),eDn=edgeOf(qd,1-x.up),need=(S.minEdge+(x.official?0:2))/100,fmtEdge=e=>e==null?'n/a':((e>=0?'+':'')+(e*100).toFixed(1)+' pts (need +'+(need*100).toFixed(0)+')'),quality=x.feeds<2||(x.feedSpread!=null&&x.feedSpread>.002)?'<span class="badge bad">data warning</span>':x.official?'<span class="badge good">official strike</span>':'<span class="badge">estimated strike</span>';
  return `<div class="wolf"><h3>🐺 Wolf's Prediction: ${side.toUpperCase()} <small>(${strength}, ${pct(p)})</small>${quality}</h3>`+
  `<div class="proj">Projected to end at ${money(x.proj)}</div><canvas class="pxchart" data-tf="${m.tf}"></canvas><div class="legend">BTC price (last ${m.tf==300?20:60} min) · <span style="color:#ffb84d">- - price to beat</span> · <span style="color:#5ee0a0">● projected end</span> · shaded = 68% range</div>`+
- rows([['Price to beat',money(x.K)],['Projected finish vs beat',(x.proj>=x.K?'+':'−')+money(Math.abs(x.proj-x.K))],['Likely range (68%)',money(x.lo68)+' – '+money(x.hi68)],['Wider range (90%)',money(x.lo90)+' – '+money(x.hi90)],['Wolf P(Up)',pct(x.up)],['Market implied P(Up)',mkt==null?'n/a':pct(mkt)],['Wolf vs market',mkt==null?'n/a':((x.up-mkt>=0?'+':'')+((x.up-mkt)*100).toFixed(1)+' pts')],['Chart signal (backtested)',x.chart==null?'loading history':((x.chartAdj>=0?'+':'')+(x.chartAdj*100).toFixed(1)+' pts to P(Up)')],['BUY UP edge',fmtEdge(eUp)],['BUY DOWN edge',fmtEdge(eDn)]])+
+ rows([['Price to beat',money(x.K)],['Projected finish vs beat',(x.proj>=x.K?'+':'−')+money(Math.abs(x.proj-x.K))],['Likely range (68%)',money(x.lo68)+' – '+money(x.hi68)],['Wider range (90%)',money(x.lo90)+' – '+money(x.hi90)],['Wolf P(Up)',pct(x.up)],['Market implied P(Up)',mkt==null?'n/a':pct(mkt)],['Wolf vs market',mkt==null?'n/a':((x.up-mkt>=0?'+':'')+((x.up-mkt)*100).toFixed(1)+' pts')],['Chart signal (backtested)',x.chart==null?'loading history':((x.chartAdj>=0?'+':'')+(x.chartAdj*100).toFixed(1)+' pts to P(Up)')],['BUY UP edge',fmtEdge(eUp)],['BUY DOWN edge',fmtEdge(eDn)],['AI learning',x.learn?.w?x.learn.nWin+' settled windows · learned P(Up) '+pct(x.learnP)+' · blend '+pct(x.learnA):'collecting settled windows ('+(x.learn?.nWin||0)+' so far, needs ~15+ to start blending)']])+
  `<small>Projected end is the model's expected settlement (60s TWAP) price from current BTC, time left, and recent volatility — no outside source knows the closing price. The range is the honest part: the wider it is, the less certain the call.</small></div>`}
 
 /* settlement and display */
@@ -142,8 +161,8 @@ async function settle(){const open=new Set([...L.trades.filter(t=>!t.result).map
  if(lossToday()>=S.bank*S.dayLoss/100){locked=true;save('lock',true)}stats()}
 const rows=a=>'<table>'+a.map(r=>'<tr>'+r.map(c=>`<td>${c}</td>`).join('')+'</tr>').join('')+'</table>';
 function forceAllIn(m,x){if(m.rate==null||x.left<60||L.trades.some(t=>!t.result&&t.end>now()/1000))return;const cheap=location.search.includes('allin=cheap');if(!cheap&&!location.search.includes('allin=down'))return;for(const side of cheap?['Up','Down']:['Down']){const q=quote(m,side);if(!q||q.ask-q.bid>.0301)continue;if(cheap?(q.ask<.05||q.ask>.17):(q.ask<.40||q.ask>.85))continue;const key=m.slug+side+(cheap?'-cheap2':'-allin');if(L.trades.some(t=>t.key==key))continue;const stake=cheap?30:48,cost=q.ask+fee(q.ask,m.rate);L.trades.push({key,slug:m.slug,tf:m.tf,end:m.end,at:now(),side,price:q.ask,p:x.up!=null?(side=='Up'?x.up:1-x.up):.5,stake,shares:stake/cost});save('ledger',L);stats();return}}
-function card(tf){const m=M[tf];if(!m)return;const x=model(m);shadow(m,x);forceAllIn(m,x);const s=signal(m,x),el=$('c'+tf),d=x.price&&x.K?x.price-x.K:null,l=Math.max(0,Math.floor(x.left));
- const w=L.wins[m.slug]??={snaps:{}};w.proj??={};for(const t of [240,120,60,30])if(x.up!=null&&x.left<=t&&x.left>t-3&&w.snaps[t]==null){w.snaps[t]=x.up;if(x.proj)w.proj[t]={p:x.proj,lo:x.lo68,hi:x.hi68};save('ledger',L)}
+function card(tf){const m=M[tf];if(!m)return;const x=model(m);applyLearn(m,x);shadow(m,x);forceAllIn(m,x);const s=signal(m,x),el=$('c'+tf),d=x.price&&x.K?x.price-x.K:null,l=Math.max(0,Math.floor(x.left));
+ const w=L.wins[m.slug]??={snaps:{}};w.proj??={};for(const t of [240,120,60,30])if(x.up!=null&&x.left<=t&&x.left>t-3&&w.snaps[t]==null){w.snaps[t]=x.rawUp??x.up;w.feat??={};w.feat[t]=featVec(m,x);if(x.proj)w.proj[t]={p:x.proj,lo:x.lo68,hi:x.hi68};save('ledger',L)}
  const open=el.querySelector('details')?.open,v=x.up!=null;
  el.innerHTML=`<h2>BTC ${tf/60}-minute</h2><div class="v ${s.side=='Up'?'up':s.side?'dn':''}">${s.side?'BUY '+s.side.toUpperCase():'DO NOT BUY'}</div>`+wolfHtml(m,x)+
  (s.side?`<p style="white-space:pre-line"><b>${ticket(m,s)}</b></p>${rows([['Model / market',pct(s.p)+' / '+cents(s.q.ask)],['Edge after fee',pct(s.edge)],['Expected value',money(s.shares*s.p-s.stake)],['Break-even win rate',pct(s.cost)],['Confidence',s.grade],['Signal expires in',Math.ceil((s.until-now())/1000)+'s']])}<p>BTC is ${money(Math.abs(d))} ${d>=0?'above':'below'} the price to beat with ${l}s left, and the market asks ${cents(s.q.ask)} for ${s.side}.</p>${s.shares<m.minSize?`<small>Under ${m.minSize} shares: a resting limit order may be rejected.</small><br>`:''}<button data-copy="${tf}">Copy trade ticket</button>`:`<p>${s.no}</p>`)+
