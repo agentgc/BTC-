@@ -240,6 +240,9 @@ def main():
                    for f, y, _ in data) / len(data)
     b_raw = sum((raw - y) ** 2 for _f, y, raw in samples[cut:]) / (len(samples) - cut)
     b_learn = brier(w_hold, samples[cut:])
+    hold = samples[cut:]
+    acc_raw = sum(1 for _f, y, raw in hold if (raw >= .5) == (y == 1)) / len(hold)
+    acc_learn = sum(1 for f, y, _r in hold if (sigmoid(sum(a * b for a, b in zip(w_hold, f))) >= .5) == (y == 1)) / len(hold)
     w = train(samples)
     out = {
         "updated": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -247,13 +250,14 @@ def main():
         "w": [round(v, 5) for v in w],
         "holdoutBrierRaw": round(b_raw, 5),
         "holdoutBrierLearned": round(b_learn, 5),
+        "accRaw": round(acc_raw, 4), "accLearned": round(acc_learn, 4),
         "features": ["bias","logit(rawP)","market-rawP","chartAdj","mom","flow","prevResult","tf","elapsed","logVol","hourSin","hourCos","zDist","logitXelapsed"],
     }
     old = None
     if os.path.exists(OUT):
         try: old = json.load(open(OUT))
         except Exception: pass
-    if old and max(abs(a - b) for a, b in zip(old.get("w", []), out["w"])) < 0.001:
+    if old and "accLearned" in old and max(abs(a - b) for a, b in zip(old.get("w", []), out["w"])) < 0.001:
         print("weights unchanged, skipping write"); return
     with open(OUT, "w") as fh: json.dump(out, fh, indent=1)
     print(json.dumps(out))
