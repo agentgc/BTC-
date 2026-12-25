@@ -19,7 +19,7 @@ input{width:80px;background:#0d1b2a;color:inherit;border:1px solid #47627e;paddi
 const $=i=>document.getElementById(i),now=()=>Date.now(),clamp=(x,a,b)=>Math.max(a,Math.min(b,x));
 const load=(k,d)=>{try{return JSON.parse(localStorage.getItem(k))??d}catch{return d}},save=(k,v)=>{try{localStorage.setItem(k,JSON.stringify(v))}catch{}};
 let S=Object.assign({bank:100,risk:2,maxStake:5,minEdge:7,dayLoss:10,combined:false},load('set',{}));
-let L=Object.assign({trades:[],wins:{},results:[],resetAt:0},load('ledger',{}));
+let L=Object.assign({trades:[],wins:{},results:[],shadow:[],resetAt:0},load('ledger',{}));L.shadow??=[];
 const F={coinbase:{},kraken:{},bitstamp:{}},med=[],flow=[],M={},sig={},alerted={};let sound=false,ac,seed=null,locked=false,hist=[];
 const money=x=>x==null?'n/a':'$'+x.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2}),pct=x=>(x*100).toFixed(1)+'%',cents=x=>x==null?'n/a':+(x*100).toFixed(1)+'¢';
 const tm=(t,z)=>new Date(t*1000).toLocaleTimeString('en-US',{timeZone:z,hour:'numeric',minute:'2-digit'}),day=t=>new Date(t).toLocaleDateString('en-US',{timeZone:'America/Chicago'});
@@ -126,19 +126,22 @@ function wolfHtml(m,x){if(x.up==null||!x.proj)return `<div class="wolf"><h3>🐺
  `<small>Projected end is the model's expected settlement (60s TWAP) price from current BTC, time left, and recent volatility — no outside source knows the closing price. The range is the honest part: the wider it is, the less certain the call.</small></div>`}
 
 /* settlement and display */
-function exits(){let changed=false;for(const t of L.trades){if(t.result||t.end<=now()/1000)continue;const m=M[t.tf];if(!m||m.slug!=t.slug||m.rate==null)continue;const q=quote(m,t.side);if(!q)continue;const left=t.end-now()/1000,age=(now()-t.at)/1000;
+function shadow(m,x){const elapsed=m.tf-x.left;if(elapsed<45||elapsed>75||m.rate==null)return;for(const side of['Up','Down']){const q=quote(m,side);if(!q||q.ask<.30||q.ask>.40)continue;const prev=L.results.filter(r=>r.slug.split('-')[2]==(m.tf/60)+'m').slice(0,2);if(prev.length<2||!prev.every(r=>r.res==side))continue;const key=m.slug+side;if(L.shadow.some(t=>t.key==key))continue;const cost=q.ask+fee(q.ask,m.rate);L.shadow.push({key,slug:m.slug,tf:m.tf,end:m.end,at:now(),side,price:q.ask,bid:q.bid,stake:5,shares:5/cost,peak:q.bid,official:!!x.official});save('ledger',L)}}
+function exits(){let changed=false;for(const t of L.shadow){if(t.result||t.end<=now()/1000)continue;const m=M[t.tf];if(!m||m.slug!=t.slug)continue;const q=quote(m,t.side);if(!q)continue;t.peak=Math.max(t.peak||0,q.bid);if(!t.scalpHit&&now()-t.at<=180000&&q.bid>=t.price+.10){t.scalpHit=q.bid;t.scalpPl=t.shares*(q.bid-fee(q.bid,m.rate||0))-t.stake}changed=true}
+ for(const t of L.trades){if(t.result||t.end<=now()/1000)continue;const m=M[t.tf];if(!m||m.slug!=t.slug||m.rate==null)continue;const q=quote(m,t.side);if(!q)continue;const left=t.end-now()/1000,age=(now()-t.at)/1000;
   t.peak=Math.max(t.peak||0,q.bid);const profit=t.shares*(q.bid-fee(q.bid,m.rate))-t.stake;
   const take=left>15&&(q.bid>=.88||(profit>=5&&q.bid>=.75)||(profit>=5&&q.bid<=t.peak-.10)),stop=q.bid<=t.price/2&&left>60&&age>30;if(!take&&!stop)continue;
   t.result=take?'Cashed out':'Stopped out';t.exitPrice=q.bid;t.pl=t.shares*(q.bid-fee(q.bid,m.rate))-t.stake;changed=true}
  if(changed){save('ledger',L);stats()}}
-async function settle(){const open=new Set([...L.trades.filter(t=>!t.result).map(t=>t.slug),...Object.keys(L.wins).filter(k=>!L.wins[k].result)]);
+async function settle(){const open=new Set([...L.trades.filter(t=>!t.result).map(t=>t.slug),...L.shadow.filter(t=>!t.result).map(t=>t.slug),...Object.keys(L.wins).filter(k=>!L.wins[k].result)]);
  for(const slug of open){const [,,tf,start]=slug.split('-');if(now()/1000<+start+parseInt(tf)*60+10)continue;
   try{const e=await(await fetch('https://gamma-api.polymarket.com/events/slug/'+slug)).json(),k=e.markets[0],p=JSON.parse(k.outcomePrices).map(Number),final=+e.eventMetadata?.finalPrice||null;if(!k.closed||!p.includes(1))continue;const res=JSON.parse(k.outcomes)[p.indexOf(1)];
    for(const t of L.trades)if(t.slug==slug&&!t.result){t.result=res;t.pl=t.side==res?t.shares-t.stake:-t.stake}
+   for(const t of L.shadow)if(t.slug==slug&&!t.result){t.result=res;t.pl=t.side==res?t.shares-t.stake:-t.stake;if(!t.scalpHit)t.scalpPl=t.pl}
    if(L.wins[slug]){L.wins[slug].result=res;if(final)L.wins[slug].final=final}L.results.unshift({slug,res,final,end:+start+parseInt(tf)*60});L.results=L.results.slice(0,20);save('ledger',L)}catch{}}
  if(lossToday()>=S.bank*S.dayLoss/100){locked=true;save('lock',true)}stats()}
 const rows=a=>'<table>'+a.map(r=>'<tr>'+r.map(c=>`<td>${c}</td>`).join('')+'</tr>').join('')+'</table>';
-function card(tf){const m=M[tf];if(!m)return;const x=model(m),s=signal(m,x),el=$('c'+tf),d=x.price&&x.K?x.price-x.K:null,l=Math.max(0,Math.floor(x.left));
+function card(tf){const m=M[tf];if(!m)return;const x=model(m);shadow(m,x);const s=signal(m,x),el=$('c'+tf),d=x.price&&x.K?x.price-x.K:null,l=Math.max(0,Math.floor(x.left));
  const w=L.wins[m.slug]??={snaps:{}};w.proj??={};for(const t of [240,120,60,30])if(x.up!=null&&x.left<=t&&x.left>t-3&&w.snaps[t]==null){w.snaps[t]=x.up;if(x.proj)w.proj[t]={p:x.proj,lo:x.lo68,hi:x.hi68};save('ledger',L)}
  const open=el.querySelector('details')?.open,v=x.up!=null;
  el.innerHTML=`<h2>BTC ${tf/60}-minute</h2><div class="v ${s.side=='Up'?'up':s.side?'dn':''}">${s.side?'BUY '+s.side.toUpperCase():'DO NOT BUY'}</div>`+wolfHtml(m,x)+
@@ -149,7 +152,8 @@ function stats(){const d=L.trades.filter(t=>t.result),n=d.length,sum=f=>d.reduce
  const sn=Object.values(L.wins).filter(w=>w.result).flatMap(w=>Object.entries(w.snaps).map(([t,p])=>({t,p,y:+(w.result=='Up')}))),br=a=>a.length?(a.reduce((s,q)=>s+(q.p-q.y)**2,0)/a.length).toFixed(3):'n/a';
  const cal=[0,1,2,3,4].map(i=>{const a=sn.filter(q=>Math.min(4,Math.floor(q.p*5))==i);return[`${i*20}–${i*20+20}%`,a.length?pct(a.reduce((s,q)=>s+q.y,0)/a.length):'n/a',a.length]});
  const pj=Object.values(L.wins).filter(w=>w.final&&w.proj).flatMap(w=>Object.entries(w.proj).map(([t,q])=>({t:+t,err:Math.abs(q.p-w.final),in68:w.final>=q.lo&&w.final<=q.hi})));const pjRows=[240,120,60,30].map(t=>{const a=pj.filter(q=>q.t==t);return['Projection error at T-'+t+'s',a.length?money(a.reduce((s,q)=>s+q.err,0)/a.length)+' avg, '+pct(a.filter(q=>q.in68).length/a.length)+' inside 68% range':'n/a ('+a.length+' samples)']});
- $('stats').innerHTML=(n<30?'<div class="warn">Only '+n+' settled paper trades — far too few to prove an edge. Treat every percentage below as unproven until at least 30, ideally 100+, settled trades.</div>':'')+rows([['Trades settled',n],['Win rate',n?pct(sum(t=>+(t.pl>0))/n):'n/a'],['Paper P/L after fees',money(pl)],['ROI',st?pct(pl/st):'n/a'],['Brier (trades)',br(d.filter(t=>t.result=='Up'||t.result=='Down').map(t=>({p:t.p,y:+(t.side==t.result)})))],...[240,120,60,30].map(t=>[`Brier at T-${t}s`,br(sn.filter(q=>q.t==t))]),...pjRows])+
+ const sh=L.shadow.filter(t=>t.result),shPl=sh.reduce((a,t)=>a+t.pl,0),shSc=sh.reduce((a,t)=>a+(t.scalpPl??t.pl),0);
+ $('stats').innerHTML=(n<30?'<div class="warn">Only '+n+' settled paper trades — far too few to prove an edge. Treat every percentage below as unproven until at least 30, ideally 100+, settled trades.</div>':'')+rows([['Trades settled',n],['Win rate',n?pct(sum(t=>+(t.pl>0))/n):'n/a'],['Paper P/L after fees',money(pl)],['ROI',st?pct(pl/st):'n/a'],['Shadow cheap-side signals (no bets)',L.shadow.length+' logged, '+sh.length+' settled'+(sh.length?', win '+pct(sh.filter(t=>t.pl>0).length/sh.length)+', hold P/L '+money(shPl)+', scalp P/L '+money(shSc):'')],['Brier (trades)',br(d.filter(t=>t.result=='Up'||t.result=='Down').map(t=>({p:t.p,y:+(t.side==t.result)})))],...[240,120,60,30].map(t=>[`Brier at T-${t}s`,br(sn.filter(q=>q.t==t))]),...pjRows])+
  '<h2>Calibration (predicted Up, actual Up, samples)</h2>'+rows(cal)+'<h2>Signal history</h2><div class="scroll">'+rows([['Time CT','Window','Side','Price','Stake','Result','P/L'],...[...L.trades].reverse().map(t=>[tm(t.at/1000,'America/Chicago'),t.tf/60+'m',t.side,cents(t.price),'$'+t.stake,t.result||'open',t.result?money(t.pl):''])])+'</div><h2>Last 20 settled windows</h2><div class="scroll">'+rows([['Ended CT','Window','Result','Official final'],...L.results.map(r=>[tm(r.end,'America/Chicago'),r.slug.split('-')[2],r.res,r.final?money(r.final):''])])+'</div>'}
 function loop(){market(300);market(900);exits();const p=median();if(p)med.push({t:now(),p});while(med.length>3700)med.shift();while(flow.length&&flow[0].t<now()-60000)flow.shift();
  $('feeds').innerHTML=rows([...Object.entries(F).map(([n,f])=>[n,money(f.p),f.t?((now()-f.t)/1000).toFixed(1)+'s old '+(fresh(n)?'(fresh)':'(STALE)'):'not connected']),['Median (fresh exchanges)',money(p),freshCount()+' feeds fresh'],['Reference 60s TWAP (est.)',money(refTwap()),med.filter(x=>x.t>now()-60000).length+' samples'] ]);
