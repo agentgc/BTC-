@@ -24,6 +24,7 @@ FEATURES = ["bias", "logit(raw)", "(market-raw)*4", "chartAdj*20", "mom*20", "tf
 ANCHOR = ["gap", "gap*(elapsed-.5)", "gap*tf", "logit(market)"]
 W0 = [0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
 RULES = json.load(open(P("rules.json")))
+ORIG = json.load(open(P("original.json")))  # frozen pre-v3 weights: read here, never written
 SYNTH = bool(os.environ.get("CANDLES_FILE"))
 DEFAULT_RATE = 0.05  # documented BTC 5m/15m taker coefficient; site reads the live one per market
 
@@ -48,14 +49,14 @@ def settle_sd(sg, left):
     """sd of the 60s average that settles the market, seen from `left` seconds out"""
     return sg * math.sqrt(left - 40) if left > 60 else (left / 60) * sg * math.sqrt(left / 3)
 
-def chart_adj(c, price, sg, elapsed):
+def chart_adj(c, price, sg, elapsed, rsi_n=14):
     n = len(c) - 1
     if n < 65: return 0.0
     sm = sg * math.sqrt(60)
     t15 = math.log(price / c[n - 15]["c"]) / (sm * math.sqrt(15))
     m5 = math.log(price / c[n - 5]["c"]) / (sm * math.sqrt(5))
     g = l = 0.0
-    for i in range(n - 13, n + 1):
+    for i in range(n - rsi_n + 1, n + 1):
         d = c[i]["c"] - c[i - 1]["c"]; g += max(d, 0); l += max(-d, 0)
     rsi = 100 * g / (g + l) if g + l else 50
     num = den = 0.0
@@ -86,6 +87,59 @@ def anchor_feats(r, mkt, tf):
 
 def p_live(w, r, mkt, tf): return clamp(sigmoid(dot(w, feats(r, mkt, tf))), .02, .98)
 def p_anchor(w, r, mkt, tf): return clamp(sigmoid(logit(mkt, .002) + dot(w, anchor_feats(r, mkt, tf))), .002, .998)
+
+# ---------- the original pre-v3 model (commit b74da09), shadow only ----------
+# original_core / original_feats / original_blend mirror js/original.js. Rebuilt from 1-minute candles, so three
+# inputs differ from the live page: no order flow, 30s momentum taken from the 60s move, volatility from candles.
+OW0 = [0, 1] + [0] * 12
+
+def seed_sigma(c, n):
+    r = [x["c"] for x in c[-n - 1:]]; s = w = 0.0
+    for i in range(1, len(r)):
+        k = .5 ** ((len(r) - 1 - i) / (n / 4)); s += k * math.log(r[i] / r[i - 1]) ** 2 / 60; w += k
+    return math.sqrt(s / w)
+
+def original_chart(c, md, sg, left, tf):
+    """c ends with the candle that just completed"""
+    T = c[-1]["t"] + 60; by = {x["t"]: x["c"] for x in c}; sm = sg * math.sqrt(60)
+    t15 = math.log(md / by[T - 900]) / (sm * math.sqrt(15)); m5 = math.log(md / by[T - 300]) / (sm * math.sqrt(5))
+    g = l = num = den = 0.0
+    for a, b in zip(c[-15:], c[-14:]): d = b["c"] - a["c"]; g += max(d, 0); l += max(-d, 0)
+    rsi = 100 * g / (g + l) if g + l else 50
+    for h in c[-60:]: num += (h["lo"] + h["hi"] + h["c"]) / 3 * h["v"]; den += h["v"]
+    if not den: return 0.0
+    vw = math.log(md / (num / den)) / (sm * math.sqrt(60))
+    ch = (math.tanh(t15) + math.tanh((rsi - 50) / 25) + math.tanh(vw) + math.tanh(m5)) / 4
+    return clamp(.05 * clamp(1 - left / tf, 0, 1) * ch, -.035, .035)
+
+def original_core(md, price, K, sg, left, official, mom, flow, cadj, avg):
+    fwd = md
+    if left > 60: sd = sg * math.sqrt(left - 40)
+    else: w = (60 - left) / 60; fwd = w * avg + (1 - w) * price; sd = (left / 60) * sg * math.sqrt(left / 3)
+    tw = Phi(math.log(fwd / K) / max(sd, 1e-9))
+    return clamp(.5 + (clamp(tw + clamp(mom + flow, -.02, .02), 0, 1) - .5) * (.85 if official else .75) + cadj, .02, .98)
+
+def original_feats(raw, mkt, cadj, mom, flow, prev, tf, left, sg, hour, price, K):
+    el = clamp(1 - left / tf, 0, 1); h = 2 * math.pi * hour / 24
+    return [1, logit(raw), (mkt - raw) * 4, cadj * 20, mom * 20, flow * 20, 0 if prev is None else (.5 if prev else -.5),
+            .5 if tf == 900 else -.5, el - .5, clamp(math.log(sg / 2e-5), -1.5, 1.5), math.sin(h), math.cos(h),
+            clamp(math.log(price / K) / (sg * math.sqrt(max(left, 1))), -3, 3) / 3, logit(raw) * (el - .5)]
+
+def original_blend(raw, f, w, n_win):
+    lp = sigmoid(dot(w, f)); return clamp(raw + clamp(min(.7, n_win / (n_win + 60)) * (lp - raw), -.08, .08), .02, .98)
+
+def original_inputs(c, K, left, tf, mkt, prev):
+    """(raw, features as the old PAGE built them, features as the old TRAINER built them). They differed; that is kept."""
+    md = c[-1]["c"]; snap = c[-1]["t"] + 60; hour = snap // 3600 % 24
+    sg = max(seed_sigma(c, 15), seed_sigma(c, 60)); old = sigma(c)
+    if not sg or not old: return None
+    avg = (c[-1]["lo"] + c[-1]["hi"] + md) / 3; step = math.log(md / c[-2]["c"]); el = clamp(1 - left / tf, 0, 1)
+    mom = clamp(step / (sg * math.sqrt(60)) / 2, -1, 1) * .01; cadj = original_chart(c, md, sg, left, tf)
+    raw = original_core(md, avg, K, sg, left, True, mom, 0, cadj, avg)
+    page = original_feats(raw, mkt, cadj, mom, 0, prev, tf, left, sg, hour, avg, K)
+    tm = clamp(step / (old * math.sqrt(60)) / 2, -1, 1) * .01; tc = chart_adj(c, md, old, el, 15)
+    traw = clamp(.5 + (clamp(Phi(math.log(md / K) / (old * math.sqrt(left))) + tm, 0, 1) - .5) * .85 + tc, .02, .98)
+    return raw, page, original_feats(traw, mkt, tc, tm, 0, prev, tf, left, old, hour, md, K)
 
 # ---------- data ----------
 def http_json(url):
@@ -166,9 +220,12 @@ def build(C, cache):
             c = L[i - 66:i + 1]
             if c[-1]["t"] - c[0]["t"] != 66 * 60: continue  # gap in candles
             r = raw_model(c, c[-1]["c"], w["K"], left, w["tf"])
-            if r: S.append({"start": w["start"], "tf": w["tf"], "left": left, "y": w["y"], "mkt": m, "r": r,
+            prev = cache.get(f"btc-updown-{w['tf']//60}m-{w['start'] - w['tf']}", {}).get("y")
+            o = r and original_inputs(c, w["K"], left, w["tf"], m, prev)
+            if o: S.append({"start": w["start"], "tf": w["tf"], "left": left, "y": w["y"], "mkt": m, "r": r,
                             "nxt": m if SYNTH else w.get("nxt", {}).get(str(left)),
-                            "f": feats(r, m, w["tf"]), "g": anchor_feats(r, m, w["tf"])})
+                            "f": feats(r, m, w["tf"]), "g": anchor_feats(r, m, w["tf"]),
+                            "o": o})
     S.sort(key=lambda s: (s["start"], s["tf"], -s["left"]))  # real time order, both timeframes mixed
     return S
 
@@ -213,9 +270,13 @@ def walk_forward(S, folds=5):
         te = [s for s in S if a <= s["start"] < b]
         if len(tr) < 500 or not te: continue
         wl, wa = fit_both(tr)
+        old = [s for s in tr if s["start"] >= a - 14 * 86400]  # the old trainer kept 14 days
+        wo = fit([s["o"][2] for s in old], [s["y"] for s in old], OW0[:])
         for s in te:
             s["p"] = {"raw": s["r"]["raw"], "live": p_live(wl, s["r"], s["mkt"], s["tf"]),
-                      "anchor": p_anchor(wa, s["r"], s["mkt"], s["tf"]), "favorite": s["mkt"]}
+                      "anchor": p_anchor(wa, s["r"], s["mkt"], s["tf"]), "favorite": s["mkt"],
+                      "original": original_blend(s["o"][0], s["o"][1], wo, ORIG["nWin"]),       # old recipe, refit on the past
+                      "frozen": original_blend(s["o"][0], s["o"][1], ORIG["w"], ORIG["nWin"])}  # only fair after the cutoff
             out.append(s)
     return out
 
@@ -230,14 +291,17 @@ def cl_mean(rows):
 
 def nwin(S): return len({(s["start"], s["tf"]) for s in S})
 
-def score(S):
+def score(S, orig="original"):
+    if not S: return {"n": 0, "windows": 0}
     e = lambda s, k: (s["p"][k] - s["y"]) ** 2
     o = {"n": len(S), "windows": nwin(S)}
-    for k, m in (("raw", "raw"), ("learned", "live"), ("anchor", "anchor"), ("market", "favorite")):
+    for k, m in (("raw", "raw"), ("original", orig), ("learned", "live"), ("anchor", "anchor"), ("market", "favorite")):
         o[k] = round(sum(e(s, m) for s in S) / len(S), 5)
         o["acc_" + k] = round(sum((s["p"][m] >= .5) == bool(s["y"]) for s in S) / len(S), 4)
     o["learnedMinusRaw"] = cl_mean([(s["start"], e(s, "live") - e(s, "raw"), 1) for s in S])
     o["learnedMinusMarket"] = cl_mean([(s["start"], e(s, "live") - e(s, "favorite"), 1) for s in S])
+    o["learnedMinusOriginal"] = cl_mean([(s["start"], e(s, "live") - e(s, orig), 1) for s in S])
+    o["originalMinusMarket"] = cl_mean([(s["start"], e(s, orig) - e(s, "favorite"), 1) for s in S])
     o["anchorMinusMarket"] = cl_mean([(s["start"], e(s, "anchor") - e(s, "favorite"), 1) for s in S])
     return o
 
@@ -251,7 +315,7 @@ def best_side(p_up, mkt, model, rule, nxt=None):
         fill = m + rule["slip"]
         if not (rule["lo"] <= m <= rule["hi"]) or fill >= 1: continue
         e = p - fill - fee(fill, DEFAULT_RATE)
-        paid = min(max(m, x) + rule["slip"], .99); cost = paid + fee(paid, DEFAULT_RATE)
+        paid = min(max(m, x) + RULES["live"]["slip"], .99); cost = paid + fee(paid, DEFAULT_RATE)
         if best is None or e > best["edge"]: best = {"side": side, "edge": e, "cost": cost}
     return best
 
@@ -323,14 +387,15 @@ def main():
     gate = {"useLearned": sc["learnedMinusRaw"][2] < 0,
             "beatsMarket": sc["learnedMinusMarket"][2] < 0,
             "edgeProven": live["n"] >= RULES["promotion"]["minWindows"] and live["roi"][1] > 0}
-    rep["model"] = {"score": sc, "byTf": {str(tf): score([s for s in T if s["tf"] == tf]) for tf in SNAPS},
+    fwd = score([s for s in T if s["start"] >= ORIG["cutoff"]], "frozen")  # windows the frozen original never saw
+    rep["model"] = {"score": sc, "forward": fwd, "byTf": {str(tf): score([s for s in T if s["tf"] == tf]) for tf in SNAPS},
                     "bands": bands(T), "variants": vs, "gate": gate}
     wl, wa = fit_both(S)
     dump("report.json", rep)
     dump("weights.json", {"schema": 3, "updated": stamp, "synthetic": synthetic, "windows": nwin(S), "samples": len(S),
                           "features": FEATURES, "w": [round(v, 5) for v in wl],
                           "anchorFeatures": ANCHOR, "anchor": [round(v, 5) for v in wa], "useLearned": gate["useLearned"]})
-    print(json.dumps({"score": sc, "gate": gate, "live": live}))
+    print(json.dumps({"score": sc, "forward": fwd, "gate": gate, "live": live}))
 
 def fixtures():
     rnd = random.Random(7); out = []
@@ -341,7 +406,11 @@ def fixtures():
         tf = rnd.choice((300, 900)); left = rnd.choice(SNAPS[tf] + (35, 20)); K = p * math.exp(rnd.gauss(0, .0008)); m = rnd.uniform(.03, .97); off = rnd.random() < .7
         wl = [rnd.gauss(0, .5) for _ in FEATURES]; wa = [rnd.gauss(0, .3) for _ in ANCHOR]
         r = raw_model(c, p, K, left, tf, off)
-        out.append({"c": c, "price": p, "K": K, "left": left, "tf": tf, "off": off, "mkt": m, "wl": wl, "wa": wa,
+        osg, mom, flow, cadj, avg = 3e-5, rnd.uniform(-.01, .01), rnd.uniform(-.01, .01), original_chart(c, p, 3e-5, left, tf), p * 1.0002
+        hour, prev = rnd.randrange(24), rnd.choice((None, 0, 1)); oraw = original_core(p, p * .9999, K, osg, left, off, mom, flow, cadj, avg)
+        of = original_feats(oraw, m, cadj, mom, flow, prev, tf, left, osg, hour, p * .9999, K)
+        out.append({"o": {"sg": osg, "mom": mom, "flow": flow, "cadj": cadj, "avg": avg, "hour": hour, "prev": prev, "s15": seed_sigma(c, 15), "s60": seed_sigma(c, 60),
+                    "raw": oraw, "p": original_blend(oraw, of, ORIG["w"], ORIG["nWin"])}, "c": c, "price": p, "K": K, "left": left, "tf": tf, "off": off, "mkt": m, "wl": wl, "wa": wa,
                     "raw": r["raw"], "live": p_live(wl, r, m, tf), "anchor": p_anchor(wa, r, m, tf)})
     print(json.dumps(out))
 
