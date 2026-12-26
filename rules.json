@@ -1,9 +1,10 @@
 {
- "version": "3.0.0",
+ "version": "3.1.0",
  "live": {"model": "live", "minEdge": 0.07, "estExtra": 0.02, "lo": 0.40, "hi": 0.85, "slip": 0.01, "maxSpread": 0.0301, "minLeft": 20, "minElapsed": 15, "minFeeds": 2, "maxFeedSpread": 0.002},
  "exits": {"takeBid": 0.88, "profit": 5, "profitBid": 0.75, "peakDrop": 0.10, "stopFrac": 0.5},
  "throttle": [{"drawdown": 0.20, "mult": 0.5}, {"drawdown": 0.40, "mult": 0.25}],
  "promotion": {"minWindows": 300},
+ "adopted": null,
  "variants": [
   {"id": "live", "name": "Live rule: 7+ pts, 40-85c"},
   {"id": "noslip", "name": "Old edge math (fee, no slippage)", "slip": 0},
@@ -11,6 +12,7 @@
   {"id": "early", "name": "No entries in last 90s", "minLeft": 90},
   {"id": "raw", "name": "Raw model, no learning", "model": "raw"},
   {"id": "anchor", "name": "Market-anchored model, 3+ pts", "model": "anchor", "minEdge": 0.03},
-  {"id": "control", "name": "Control: always buy favorite", "model": "favorite", "minEdge": -1, "lo": 0.50}
+  {"id": "control", "name": "Control: always buy favorite", "model": "favorite", "minEdge": -1, "lo": 0.50},
+  {"id": "original", "name": "Original pre-v3 model and rule", "model": "original", "slip": 0}
  ]
 }

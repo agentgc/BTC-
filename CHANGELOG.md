@@ -1,3 +1,19 @@
+# 3.1.0: the original runs in shadow
+**Original model:** the pre-v3 model (commit b74da09) is back as `js/original.js`, with its weights frozen in `original.json` at the last pre-v3 retrain (26 Dec 2026, 20:47 UTC). It makes one graded call per window, at 2:00 left (5m) and 4:00 left (15m), the same second as Learned and Market. It never places a bet.
+
+**Graded in two places:** on your device while the page is open, and in the hourly Action for settled windows even when it is closed.
+
+**Honesty panel:** Original vs Learned vs Market with Brier, accuracy and window counts, plus the gap between each pair with 95% ranges. Gaps say "too few" under 300 windows. The raw v3 model moved into the details section.
+
+**Locks:**
+- A bet that does not come from the live model is refused by the ledger itself.
+- If the buy rule in `rules.json` is edited without a matching shadow test that passed (300+ windows, range above zero), the page places no bets and says why.
+- "Ready to review" is stricter: it now allows for 8 rules being tested at once.
+
+**Rule tests:** added "Original pre-v3 model and rule". **Fixed:** "Old edge math" was charged less slippage than the other tests, which flattered it. All tests now pay the same cost. Live rule-test counts restart because the version changed. Your paper bets and contests carry over.
+
+**Unchanged:** 7+, 9+, 40-85c, exits, contests, the learned model and its training.
+
 # 3.0.0
 **Honesty panel:** settled bets, win rate against break-even, results by edge band with ranges, Brier raw/learned/market, last retrain and late warning, estimated-strike warning and average miss, sample size on every row.
 
