@@ -1,1 +1,44 @@
-{"schema": 3, "status": "waiting for first retrain"}
+{
+ "schema": 3,
+ "updated": "2026-12-26T21:40:54Z",
+ "synthetic": false,
+ "windows": 5756,
+ "samples": 24432,
+ "features": [
+  "bias",
+  "logit(raw)",
+  "(market-raw)*4",
+  "chartAdj*20",
+  "mom*20",
+  "tf",
+  "elapsed-.5",
+  "logVol",
+  "z/3",
+  "logit(raw)*(elapsed-.5)"
+ ],
+ "w": [
+  -0.05243,
+  1.21566,
+  0.66071,
+  -0.13633,
+  -0.10119,
+  -0.02219,
+  0.01209,
+  0.02617,
+  0.5406,
+  0.55119
+ ],
+ "anchorFeatures": [
+  "gap",
+  "gap*(elapsed-.5)",
+  "gap*tf",
+  "logit(market)"
+ ],
+ "anchor": [
+  0.43064,
+  -0.17167,
+  0.08492,
+  0.15204
+ ],
+ "useLearned": true
+}
