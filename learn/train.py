@@ -1,266 +1,349 @@
 #!/usr/bin/env python3
-"""Shared 24/7 learning for Wolf's BTC Prediction.
+"""Hourly retrain + backtest. Plain Python, no packages, no secrets.
 
-Runs on GitHub Actions (plain Python, no AI/LLM calls, no tokens).
-Rebuilds the last N days of 5m/15m windows from Coinbase 1-minute candles,
-reconstructs the site model's features at several points in each window,
-fits a ridge-regularized logistic regression against the settled outcome,
-and writes weights.json for the website to blend into Wolf's %.
+Writes weights.json (model) and report.json (what the honesty panel shows).
+Every score is walk-forward: a window is only scored by weights fitted on
+EARLIER windows of both timeframes, with a gap so none overlap.
 
-Feature vector (must match featVec in index.html):
- [1, logit(rawP), (market-rawP)*4, chartAdj*20, mom*20, flow*20,
-  prevResult(+/-0.5), tfFlag(+/-0.5), elapsed-0.5]
-Market/flow are not reconstructable from candles, so they are 0 here and
-their weights stay at the prior (0); the browser-local learner can still
-learn those from live snapshots.
+The feature maths must match js/core.js exactly. tests/parity checks that.
+  python3 learn/train.py                 full run (needs network)
+  python3 learn/train.py --market-only   market section only, from the cache
+  python3 learn/train.py --fixtures      print parity fixtures
 """
-import json, math, os, time, urllib.request
+import json, math, os, random, sys, time, urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
-DAYS = 14
+DAYS = 30
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-OUT = os.path.join(ROOT, "weights.json")
-CACHE = os.path.join(ROOT, "learn", "poly_cache.json")
+P = lambda *a: os.path.join(ROOT, *a)
+CACHE = P("learn", "poly_cache.json")
 SNAPS = {300: (240, 180, 120, 60), 900: (720, 480, 240, 120, 60)}
-W0 = [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+FEATURES = ["bias", "logit(raw)", "(market-raw)*4", "chartAdj*20", "mom*20", "tf", "elapsed-.5",
+            "logVol", "z/3", "logit(raw)*(elapsed-.5)"]
+ANCHOR = ["gap", "gap*(elapsed-.5)", "gap*tf", "logit(market)"]
+W0 = [0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+RULES = json.load(open(P("rules.json")))
+SYNTH = bool(os.environ.get("CANDLES_FILE"))
+DEFAULT_RATE = 0.05  # documented BTC 5m/15m taker coefficient; site reads the live one per market
 
+# ---------- shared maths (mirror of js/core.js) ----------
 def clamp(x, a, b): return max(a, min(b, x))
-def Phi(z): return 0.5 * (1 + math.erf(z / math.sqrt(2)))
-def logit(p): p = clamp(p, .02, .98); return math.log(p / (1 - p))
+def Phi(z): return 0.5 * math.erfc(-z / math.sqrt(2))
+def logit(p, e=.02): p = clamp(p, e, 1 - e); return math.log(p / (1 - p))
 def sigmoid(z): return 1 / (1 + math.exp(-clamp(z, -8, 8)))
+def dot(w, f): return sum(a * b for a, b in zip(w, f))
+def fee(p, r): return r * p * (1 - p)
 
-def fetch_candles(days):
-    end = int(time.time()) // 60 * 60
-    start = end - days * 86400 - 7200
-    candles = {}
-    t = start
-    while t < end:
-        chunk_end = min(t + 300 * 60, end)
-        iso = lambda s: datetime.fromtimestamp(s, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        url = ("https://api.exchange.coinbase.com/products/BTC-USD/candles"
-               f"?granularity=60&start={iso(t)}&end={iso(chunk_end)}")
-        req = urllib.request.Request(url, headers={"User-Agent": "wolf-btc-learner/1.0"})
-        for attempt in range(3):
-            try:
-                rows = json.loads(urllib.request.urlopen(req, timeout=20).read())
-                break
-            except Exception:
-                if attempt == 2: raise
-                time.sleep(2 * (attempt + 1))
-        for r in rows:  # [t, lo, hi, open, close, vol]
-            candles[r[0]] = {"t": r[0], "lo": r[1], "hi": r[2], "o": r[3], "c": r[4], "v": r[5]}
-        t = chunk_end
-        time.sleep(0.12)
-    return candles
+def sigma(c):
+    """per-second vol from the last 60 completed 1-minute closes, half-life 15"""
+    s = w = 0.0; n = len(c) - 1
+    for i in range(max(1, n - 60), n + 1):
+        if c[i]["t"] - c[i - 1]["t"] != 60: continue
+        k = 0.5 ** ((n - i) / 15)
+        s += k * math.log(c[i]["c"] / c[i - 1]["c"]) ** 2 / 60; w += k
+    return math.sqrt(s / w) if w and s > 0 else None
 
-def sigma_per_sec(times, C, idx):
-    # weighted vol from prior 60 one-minute log returns (mirrors site seed)
-    s = w = 0.0
-    for i in range(max(1, idx - 60), idx + 1):
-        if times[i] - times[i - 1] != 60: continue
-        k = 0.5 ** ((idx - i) / 15)
-        s += k * math.log(C[times[i]]["c"] / C[times[i - 1]]["c"]) ** 2 / 60
-        w += k
-    return math.sqrt(s / w) if w else None
+def settle_sd(sg, left):
+    """sd of the 60s average that settles the market, seen from `left` seconds out"""
+    return sg * math.sqrt(left - 40) if left > 60 else (left / 60) * sg * math.sqrt(left / 3)
 
-def chart_adj(times, C, idx, price, sg, elapsed):
-    if idx < 65: return 0.0
+def chart_adj(c, price, sg, elapsed):
+    n = len(c) - 1
+    if n < 65: return 0.0
     sm = sg * math.sqrt(60)
-    c15, c5 = C[times[idx - 15]]["c"], C[times[idx - 5]]["c"]
-    trend15 = math.log(price / c15) / (sm * math.sqrt(15))
-    mom5 = math.log(price / c5) / (sm * math.sqrt(5))
+    t15 = math.log(price / c[n - 15]["c"]) / (sm * math.sqrt(15))
+    m5 = math.log(price / c[n - 5]["c"]) / (sm * math.sqrt(5))
     g = l = 0.0
-    for i in range(idx - 14, idx + 1):
-        d = C[times[i]]["c"] - C[times[i - 1]]["c"]
-        g += max(d, 0); l += max(-d, 0)
+    for i in range(n - 13, n + 1):
+        d = c[i]["c"] - c[i - 1]["c"]; g += max(d, 0); l += max(-d, 0)
     rsi = 100 * g / (g + l) if g + l else 50
     num = den = 0.0
-    for i in range(idx - 59, idx + 1):
-        h = C[times[i]]; num += ((h["lo"] + h["hi"] + h["c"]) / 3) * h["v"]; den += h["v"]
+    for h in c[n - 59:n + 1]: num += (h["lo"] + h["hi"] + h["c"]) / 3 * h["v"]; den += h["v"]
     if not den: return 0.0
-    vwap_dist = math.log(price / (num / den)) / (sm * math.sqrt(60))
-    chart = (math.tanh(trend15) + math.tanh((rsi - 50) / 25) +
-             math.tanh(vwap_dist) + math.tanh(mom5)) / 4
-    return clamp(.05 * elapsed * chart, -.035, .035)
+    vw = math.log(price / (num / den)) / (sm * math.sqrt(60))
+    ch = (math.tanh(t15) + math.tanh((rsi - 50) / 25) + math.tanh(vw) + math.tanh(m5)) / 4
+    return clamp(.05 * elapsed * ch, -.035, .035)
 
+def raw_model(c, price, K, left, tf, official=True, fwd=None):
+    sg = sigma(c)
+    if not sg: return None
+    sd = settle_sd(sg, left); el = clamp(1 - left / tf, 0, 1); fwd = fwd or price
+    z = math.log(fwd / K) / max(sd, 1e-9)
+    mom = clamp(math.log(price / c[-2]["c"]) / (sg * math.sqrt(60)) / 2, -1, 1) * .01
+    cadj = chart_adj(c, price, sg, el)
+    raw = clamp(.5 + (clamp(Phi(z) + mom, 0, 1) - .5) * (.85 if official else .75) + cadj, .02, .98)
+    return {"raw": raw, "sg": sg, "sd": sd, "el": el, "z": clamp(z, -3, 3), "mom": mom, "cadj": cadj}
 
+def feats(r, mkt, tf):
+    lr = logit(r["raw"])
+    return [1, lr, (mkt - r["raw"]) * 4, r["cadj"] * 20, r["mom"] * 20, .5 if tf == 900 else -.5,
+            r["el"] - .5, clamp(math.log(r["sg"] / 2e-5), -1.5, 1.5), r["z"] / 3, lr * (r["el"] - .5)]
+
+def anchor_feats(r, mkt, tf):
+    lm = logit(mkt, .002); g = logit(r["raw"]) - lm
+    return [g, g * (r["el"] - .5), g * (.5 if tf == 900 else -.5), lm]
+
+def p_live(w, r, mkt, tf): return clamp(sigmoid(dot(w, feats(r, mkt, tf))), .02, .98)
+def p_anchor(w, r, mkt, tf): return clamp(sigmoid(logit(mkt, .002) + dot(w, anchor_feats(r, mkt, tf))), .002, .998)
+
+# ---------- data ----------
 def http_json(url):
-    req = urllib.request.Request(url, headers={"User-Agent": "wolf-btc-learner/1.0"})
-    for attempt in range(3):
+    req = urllib.request.Request(url, headers={"User-Agent": "btc-5m15m-learner/3"})
+    for a in range(3):
         try: return json.loads(urllib.request.urlopen(req, timeout=20).read())
         except Exception:
-            if attempt == 2: raise
-            time.sleep(1.5 * (attempt + 1))
+            if a == 2: raise
+            time.sleep(1.5 * (a + 1))
 
-def fetch_poly_window(tf, start):
-    slug = f"btc-updown-{tf//60}m-{start}"
-    e = http_json(f"https://gamma-api.polymarket.com/events/slug/{slug}")
+def fetch_candles(start, end):
+    if os.environ.get("CANDLES_FILE"):
+        return {r["t"]: r for r in json.load(open(os.environ["CANDLES_FILE"]))}
+    iso = lambda s: datetime.fromtimestamp(s, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    out, t = {}, start
+    while t < end:
+        e = min(t + 300 * 60, end)
+        for r in http_json("https://api.exchange.coinbase.com/products/BTC-USD/candles"
+                           f"?granularity=60&start={iso(t)}&end={iso(e)}"):
+            out[r[0]] = {"t": r[0], "lo": r[1], "hi": r[2], "o": r[3], "c": r[4], "v": r[5]}
+        t = e; time.sleep(0.12)
+    return out
+
+def fetch_window(tf, start):
+    e = http_json(f"https://gamma-api.polymarket.com/events/slug/btc-updown-{tf//60}m-{start}")
     k = e["markets"][0]; meta = e.get("eventMetadata") or {}
     if not k.get("closed") or not meta.get("priceToBeat"): return None
-    prices = json.loads(k["outcomePrices"]); outcomes = json.loads(k["outcomes"])
-    y = 1 if outcomes[prices.index(max(prices))] == "Up" else 0
-    # market price of Up at each snapshot from actual trades (last trade at/before)
-    trades, cursor = [], None
+    prices = [float(x) for x in json.loads(k["outcomePrices"])]; outs = json.loads(k["outcomes"])
+    if 1.0 not in prices: return None  # not cleanly resolved yet
+    trades, cur = [], None
     for _ in range(8):
-        url = f"https://data-api.polymarket.com/v2/trades?condition={k['conditionId']}&limit=1000"
-        if cursor: url += f"&cursor={cursor}"
-        d = http_json(url); rows = d.get("data", [])
+        d = http_json(f"https://data-api.polymarket.com/v2/trades?condition={k['conditionId']}&limit=1000"
+                      + (f"&cursor={cur}" if cur else ""))
+        rows = d.get("data", [])
         trades += [(r["timestamp"], r["outcome_index"], r["price"]) for r in rows]
-        cursor = (d.get("pagination") or {}).get("next_cursor")
-        if not rows or min(r["timestamp"] for r in rows) <= start or not cursor: break
+        cur = (d.get("pagination") or {}).get("next_cursor")
+        if not rows or min(r["timestamp"] for r in rows) <= start or not cur: break
         time.sleep(0.05)
-    trades.sort()
-    mkt = {}
+    trades.sort(); mkt, age, nxt = {}, {}, {}
     for left in SNAPS[tf]:
-        snap_t = start + tf - left
-        prior = [t for t in trades if t[0] <= snap_t]
+        at = start + tf - left; prior = [t for t in trades if t[0] <= at]
         if prior:
-            _ts, oi, pr = prior[-1]
-            mkt[str(left)] = round(pr if oi == 0 else 1 - pr, 4)
-    return {"tf": tf, "start": start, "K": meta["priceToBeat"],
-            "final": meta.get("finalPrice"), "y": y, "mkt": mkt}
+            ts, oi, pr = prior[-1]
+            mkt[str(left)] = round(pr if oi == 0 else 1 - pr, 4); age[str(left)] = at - ts
+        # price of the first trade 2-20s AFTER the snapshot: what you could really have paid
+        after = next((t for t in trades if at + 2 <= t[0] <= at + 20), None)
+        if after: nxt[str(left)] = round(after[2] if after[1] == 0 else 1 - after[2], 4)
+    return {"tf": tf, "start": start, "K": meta["priceToBeat"], "final": meta.get("finalPrice"),
+            "y": 1 if outs[prices.index(1.0)] == "Up" else 0, "mkt": mkt, "age": age, "nxt": nxt}
 
-def update_poly_cache():
-    cache = {}
-    if os.path.exists(CACHE):
-        try: cache = json.load(open(CACHE))
-        except Exception: cache = {}
-    now = int(time.time()); cap = int(os.environ.get("POLY_FETCH_CAP", "400"))
-    missing = []
-    for tf in (300, 900):
-        start = (now - DAYS * 86400) // tf * tf
-        while start + tf < now - 180:
-            slug = f"btc-updown-{tf//60}m-{start}"
-            if slug not in cache: missing.append((start, tf, slug))
-            start += tf
-    missing.sort(reverse=True)  # newest first: most relevant, backfill over time
-    fetched = 0
-    from concurrent.futures import ThreadPoolExecutor
-    def job(item):
-        start, tf, slug = item
-        try: return slug, fetch_poly_window(tf, start)
-        except Exception as ex: print("poly fetch failed", slug, ex); return slug, None
-    with ThreadPoolExecutor(max_workers=6) as ex:
-        for slug, w in ex.map(job, missing[:cap]):
-            if w: cache[slug] = w; fetched += 1
-    cutoff = now - DAYS * 86400 - 3600
-    cache = {k: v for k, v in cache.items() if v["start"] >= cutoff}
-    with open(CACHE, "w") as fh: json.dump(cache, fh)
-    print(f"poly cache: {len(cache)} windows ({fetched} fetched this run, {max(0,len(missing)-cap)} still missing)")
+def update_cache():
+    cache = json.load(open(CACHE)) if os.path.exists(CACHE) else {}
+    now = int(time.time()); cap = int(os.environ.get("POLY_FETCH_CAP", "400")); miss = []
+    for tf in SNAPS:
+        s = (now - DAYS * 86400) // tf * tf
+        while s + tf < now - 180:
+            if "nxt" not in cache.get(f"btc-updown-{tf//60}m-{s}", {}): miss.append((s, tf))
+            s += tf
+    miss.sort(reverse=True)
+    def job(it):
+        try: return it, fetch_window(it[1], it[0])
+        except Exception as ex: print("fetch failed", it, ex); return it, None
+    got = 0
+    with ThreadPoolExecutor(6) as ex:
+        for (s, tf), w in ex.map(job, miss[:cap]):
+            if w: cache[f"btc-updown-{tf//60}m-{s}"] = w; got += 1
+    cache = {k: v for k, v in cache.items() if v["start"] >= now - DAYS * 86400 - 3600}
+    json.dump(cache, open(CACHE, "w"), separators=(",", ":"))
+    print(f"cache {len(cache)} windows, +{got}, {max(0, len(miss) - cap)} still missing")
     return cache
 
-def build_samples(C, poly=None):
-    times = sorted(C)
-    pos = {t: i for i, t in enumerate(times)}
-    samples, n_win = [], 0
-    now = int(time.time())
-    for tf, snaps in SNAPS.items():
-        prev_y = None
-        start = (now - DAYS * 86400) // tf * tf
-        while start + tf < now - 120:
-            prev_c, last_c = C.get(start - 60), C.get(start + tf - 60)
-            pw = (poly or {}).get(f"btc-updown-{tf//60}m-{start}")
-            if prev_c and last_c:
-                K = pw["K"] if pw else (prev_c["lo"] + prev_c["hi"] + prev_c["c"]) / 3
-                final = (last_c["lo"] + last_c["hi"] + last_c["c"]) / 3
-                y = pw["y"] if pw else (1 if final >= K else 0)
-                made = False
-                for left in snaps:
-                    snap_t = start + tf - left
-                    idx = pos.get(snap_t - 60)  # last completed minute
-                    if idx is None or idx < 65: continue
-                    price = C[times[idx]]["c"]
-                    sg = sigma_per_sec(times, C, idx)
-                    if not sg: continue
-                    base = Phi(math.log(price / K) / (sg * math.sqrt(left)))
-                    elapsed = clamp(1 - left / tf, 0, 1)
-                    cadj = chart_adj(times, C, idx, price, sg, elapsed)
-                    ret1 = math.log(price / C[times[idx - 1]]["c"]) / (sg * math.sqrt(60)) if idx >= 1 else 0
-                    mom = clamp(ret1 / 2, -1, 1) * .01
-                    raw = clamp(.5 + (clamp(base + mom, 0, 1) - .5) * .85 + cadj, .02, .98)
-                    mkt = pw['mkt'].get(str(left)) if pw else None
-                    f = [1, logit(raw), ((mkt - raw) * 4 if mkt is not None else 0), cadj * 20, mom * 20, 0,
-                         (0.5 if prev_y else -0.5) if prev_y is not None else 0,
-                         0.5 if tf == 900 else -0.5, elapsed - .5,
-                         clamp(math.log(sg/2e-5),-1.5,1.5),
-                         math.sin(2*math.pi*((snap_t//3600)%24)/24),
-                         math.cos(2*math.pi*((snap_t//3600)%24)/24),
-                         clamp(math.log(price/K)/(sg*math.sqrt(left)),-3,3)/3,
-                         logit(raw)*(elapsed-.5)]
-                    samples.append((f, y, raw)); made = True
-                if made: n_win += 1
-                prev_y = y
-            start += tf
-    return samples, n_win
+def build(C, cache):
+    times = sorted(C); pos = {t: i for i, t in enumerate(times)}; L = [C[t] for t in times]; S = []
+    for w in cache.values():
+        for left in SNAPS[w["tf"]]:
+            m = w["mkt"].get(str(left)); i = pos.get(w["start"] + w["tf"] - left - 60)
+            if m is None or i is None or i < 66 or w.get("age", {}).get(str(left), 0) > 30: continue
+            c = L[i - 66:i + 1]
+            if c[-1]["t"] - c[0]["t"] != 66 * 60: continue  # gap in candles
+            r = raw_model(c, c[-1]["c"], w["K"], left, w["tf"])
+            if r: S.append({"start": w["start"], "tf": w["tf"], "left": left, "y": w["y"], "mkt": m, "r": r,
+                            "nxt": m if SYNTH else w.get("nxt", {}).get(str(left)),
+                            "f": feats(r, m, w["tf"]), "g": anchor_feats(r, m, w["tf"])})
+    S.sort(key=lambda s: (s["start"], s["tf"], -s["left"]))  # real time order, both timeframes mixed
+    return S
 
+# ---------- fit ----------
 def solve(A, b):
-    n = len(b)
-    M = [row[:] + [b[i]] for i, row in enumerate(A)]
-    for col in range(n):
-        piv = max(range(col, n), key=lambda r: abs(M[r][col]))
-        M[col], M[piv] = M[piv], M[col]
-        d = M[col][col] or 1e-12
+    n = len(b); M = [A[i][:] + [b[i]] for i in range(n)]
+    for c in range(n):
+        p = max(range(c, n), key=lambda r: abs(M[r][c])); M[c], M[p] = M[p], M[c]; d = M[c][c] or 1e-12
         for r in range(n):
-            if r != col and M[r][col]:
-                factor = M[r][col] / d
-                for c in range(col, n + 1): M[r][c] -= factor * M[col][c]
+            if r != c and M[r][c]:
+                k = M[r][c] / d
+                for j in range(c, n + 1): M[r][j] -= k * M[c][j]
     return [M[i][n] / (M[i][i] or 1e-12) for i in range(n)]
 
-def train(samples):
-    # IRLS logistic regression, ridge toward prior W0
-    w = W0[:]; lam = 30.0  # strong prior; thousands of samples overcome it where real
-    for _ in range(30):
-        A = [[0.0] * len(W0) for _ in range(len(W0))]; b = [0.0] * len(W0)
-        for f, y, _raw in samples:
-            p = sigmoid(sum(wi * fi for wi, fi in zip(w, f)))
-            q = max(p * (1 - p), 1e-6)
-            z = sum(wi * fi for wi, fi in zip(w, f)) + (y - p) / q
-            for i in range(len(W0)):
-                b[i] += q * f[i] * z
-                for j in range(len(W0)): A[i][j] += q * f[i] * f[j]
-        for i in range(len(W0)):
-            A[i][i] += lam; b[i] += lam * W0[i]
-        w_new = solve(A, b)
-        if max(abs(a - b_) for a, b_ in zip(w_new, w)) < 1e-7:
-            w = w_new; break
-        w = w_new
+def fit(X, Y, prior, off=None, lam=30.0):
+    n = len(prior); w = prior[:]
+    for _ in range(25):
+        A = [[0.0] * n for _ in range(n)]; b = [0.0] * n
+        for i, (f, y) in enumerate(zip(X, Y)):
+            z = dot(w, f); p = sigmoid(z + (off[i] if off else 0)); q = max(p * (1 - p), 1e-6)
+            t = q * z + y - p
+            for a in range(n):
+                fa = f[a]; b[a] += fa * t; Aa = A[a]; qf = q * fa
+                for c in range(a, n): Aa[c] += qf * f[c]
+        for a in range(n):
+            for c in range(a): A[a][c] = A[c][a]
+            A[a][a] += lam; b[a] += lam * prior[a]
+        new = solve(A, b); done = max(abs(u - v) for u, v in zip(new, w)) < 1e-6; w = new
+        if done: break
     return w
 
+def fit_both(S):
+    Y = [s["y"] for s in S]
+    return (fit([s["f"] for s in S], Y, W0[:]),
+            fit([s["g"] for s in S], Y, [0.0] * len(ANCHOR), [logit(s["mkt"], .002) for s in S]))
+
+def walk_forward(S, folds=5):
+    t0, t1 = S[0]["start"], S[-1]["start"] + 1; step = (t1 - t0) / (folds + 1); out = []
+    for k in range(1, folds + 1):
+        a, b = t0 + step * k, t0 + step * (k + 1)
+        tr = [s for s in S if s["start"] + s["tf"] <= a - 900]
+        te = [s for s in S if a <= s["start"] < b]
+        if len(tr) < 500 or not te: continue
+        wl, wa = fit_both(tr)
+        for s in te:
+            s["p"] = {"raw": s["r"]["raw"], "live": p_live(wl, s["r"], s["mkt"], s["tf"]),
+                      "anchor": p_anchor(wa, s["r"], s["mkt"], s["tf"]), "favorite": s["mkt"]}
+            out.append(s)
+    return out
+
+# ---------- scoring; errors clustered by hour because nearby windows share the same move ----------
+def cl_mean(rows):
+    """rows: (start, value, weight) -> weighted mean with 95% range"""
+    if not rows: return None
+    sw = sum(r[2] for r in rows); mu = sum(r[1] for r in rows) / sw; c = {}
+    for s, v, w in rows: c[s // 3600] = c.get(s // 3600, 0) + v - mu * w
+    n = len(c); se = math.sqrt(sum(x * x for x in c.values()) * n / max(n - 1, 1)) / sw
+    return [round(mu, 5), round(mu - 1.96 * se, 5), round(mu + 1.96 * se, 5)]
+
+def nwin(S): return len({(s["start"], s["tf"]) for s in S})
+
+def score(S):
+    e = lambda s, k: (s["p"][k] - s["y"]) ** 2
+    o = {"n": len(S), "windows": nwin(S)}
+    for k, m in (("raw", "raw"), ("learned", "live"), ("anchor", "anchor"), ("market", "favorite")):
+        o[k] = round(sum(e(s, m) for s in S) / len(S), 5)
+        o["acc_" + k] = round(sum((s["p"][m] >= .5) == bool(s["y"]) for s in S) / len(S), 4)
+    o["learnedMinusRaw"] = cl_mean([(s["start"], e(s, "live") - e(s, "raw"), 1) for s in S])
+    o["learnedMinusMarket"] = cl_mean([(s["start"], e(s, "live") - e(s, "favorite"), 1) for s in S])
+    o["anchorMinusMarket"] = cl_mean([(s["start"], e(s, "anchor") - e(s, "favorite"), 1) for s in S])
+    return o
+
+def best_side(p_up, mkt, model, rule, nxt=None):
+    """Better side inside the price band. The DECISION uses the price seen at the snapshot;
+    the COST uses the next real trade, so a stale quote cannot create a fake edge."""
+    best = None
+    if nxt is None: return None
+    for side, p, m, x in (("Up", p_up, mkt, nxt), ("Down", 1 - p_up, 1 - mkt, 1 - nxt)):
+        if model == "favorite" and m < .5: continue
+        fill = m + rule["slip"]
+        if not (rule["lo"] <= m <= rule["hi"]) or fill >= 1: continue
+        e = p - fill - fee(fill, DEFAULT_RATE)
+        paid = min(max(m, x) + rule["slip"], .99); cost = paid + fee(paid, DEFAULT_RATE)
+        if best is None or e > best["edge"]: best = {"side": side, "edge": e, "cost": cost}
+    return best
+
+def bet_stats(B):
+    if not B: return {"n": 0}
+    r = cl_mean([(b["start"], b["win"] - b["cost"], b["cost"]) for b in B])
+    return {"n": len(B), "win": round(sum(b["win"] for b in B) / len(B), 4),
+            "need": round(sum(b["cost"] for b in B) / len(B), 4), "roi": r}
+
+def bands(S):
+    rule = {**RULES["live"]}; out = []; edges = [-1, 0, .03, .07, .09, .12, 1]; pick = {300: 120, 900: 240}
+    B = []
+    for s in S:  # one look per window so the counts are honest
+        if s["left"] != pick[s["tf"]]: continue
+        b = best_side(s["p"]["live"], s["mkt"], "live", rule, s["nxt"])
+        if b: B.append({**b, "start": s["start"], "win": int((b["side"] == "Up") == bool(s["y"]))})
+    for lo, hi in zip(edges, edges[1:]):
+        out.append({"lo": lo, "hi": hi, **bet_stats([b for b in B if lo <= b["edge"] < hi])})
+    return out
+
+def run_variants(S):
+    out = []
+    for v in RULES["variants"]:
+        rule = {**RULES["live"], **v}; seen, B = set(), []
+        for s in S:  # first qualifying snapshot in each window, held to settlement
+            k = (s["start"], s["tf"])
+            if k in seen or s["left"] < rule["minLeft"]: continue
+            b = best_side(s["p"][rule["model"]], s["mkt"], rule["model"], rule, s["nxt"])
+            if b and b["edge"] >= rule["minEdge"]:
+                seen.add(k); B.append({**b, "start": s["start"], "win": int((b["side"] == "Up") == bool(s["y"]))})
+        out.append({"id": v["id"], "name": v["name"], **bet_stats(B)})
+    return out
+
+def market_section(cache):
+    """No model at all: is Polymarket's own price already right?"""
+    o = {"windows": {str(tf): sum(1 for w in cache.values() if w["tf"] == tf) for tf in SNAPS}, "brier": [], "bands": []}
+    for tf in SNAPS:
+        for left in SNAPS[tf]:
+            a = [(w["mkt"][str(left)], w["y"]) for w in cache.values() if w["tf"] == tf and str(left) in w["mkt"]]
+            if a: o["brier"].append({"tf": tf, "left": left, "n": len(a),
+                "brier": round(sum((p - y) ** 2 for p, y in a) / len(a), 4),
+                "acc": round(sum((p >= .5) == bool(y) for p, y in a) / len(a), 4)})
+        for lo, hi in ((.05, .17), (.40, .85)):
+            B, gross = [], []
+            for w in cache.values():
+                if w["tf"] != tf: continue
+                for m in w["mkt"].values():
+                    for q, y in ((m, w["y"]), (1 - m, 1 - w["y"])):
+                        if lo <= q <= hi:
+                            f = q + RULES["live"]["slip"]; B.append({"start": w["start"], "win": y, "cost": f + fee(f, DEFAULT_RATE)})
+                            gross.append((w["start"], y - q, q))
+            o["bands"].append({"tf": tf, "lo": lo, "hi": hi, **bet_stats(B), "gross": cl_mean(gross)})
+    return o
+
 def main():
-    C = fetch_candles(DAYS)
-    poly = update_poly_cache()
-    samples, n_win = build_samples(C, poly)
-    if len(samples) < 500:
-        print(f"too few samples: {len(samples)}"); return
-    # honest split: fit first 70% by time order, score last 30%
-    cut = int(len(samples) * .7)
-    w_hold = train(samples[:cut])
-    def brier(ws, data):
-        return sum((sigmoid(sum(a * b for a, b in zip(ws, f))) - y) ** 2
-                   for f, y, _ in data) / len(data)
-    b_raw = sum((raw - y) ** 2 for _f, y, raw in samples[cut:]) / (len(samples) - cut)
-    b_learn = brier(w_hold, samples[cut:])
-    hold = samples[cut:]
-    acc_raw = sum(1 for _f, y, raw in hold if (raw >= .5) == (y == 1)) / len(hold)
-    acc_learn = sum(1 for f, y, _r in hold if (sigmoid(sum(a * b for a, b in zip(w_hold, f))) >= .5) == (y == 1)) / len(hold)
-    w = train(samples)
-    out = {
-        "updated": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "days": DAYS, "nWin": n_win, "n": len(samples), "polyWin": len(poly),
-        "w": [round(v, 5) for v in w],
-        "holdoutBrierRaw": round(b_raw, 5),
-        "holdoutBrierLearned": round(b_learn, 5),
-        "accRaw": round(acc_raw, 4), "accLearned": round(acc_learn, 4),
-        "features": ["bias","logit(rawP)","market-rawP","chartAdj","mom","flow","prevResult","tf","elapsed","logVol","hourSin","hourCos","zDist","logitXelapsed"],
-    }
-    old = None
-    if os.path.exists(OUT):
-        try: old = json.load(open(OUT))
-        except Exception: pass
-    if old and "accLearned" in old and max(abs(a - b) for a, b in zip(old.get("w", []), out["w"])) < 0.001:
-        print("weights unchanged, skipping write"); return
-    with open(OUT, "w") as fh: json.dump(out, fh, indent=1)
+    synthetic = SYNTH; stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    market_only = "--market-only" in sys.argv
+    cache = json.load(open(CACHE)) if (market_only or synthetic) else update_cache()
+    st = [w["start"] for w in cache.values()]
+    rep = {"schema": 3, "updated": stamp, "synthetic": synthetic, "rules": RULES["version"],
+           "from": min(st), "to": max(st), "market": market_section(cache), "model": None}
+    dump = lambda name, d: json.dump(d, open(os.path.join(os.environ.get("OUT_DIR", ROOT), name), "w"), indent=1)
+    if market_only: dump("report.json", rep); print("market-only report written"); return
+    S = build(fetch_candles(min(st) - 7200, max(st) + 900), cache)
+    print(len(S), "samples,", nwin(S), "windows")
+    if nwin(S) < 1000: raise SystemExit("too few usable windows; keeping the old files")
+    T = walk_forward(S); sc = score(T); vs = run_variants(T)
+    live = next(v for v in vs if v["id"] == "live")
+    gate = {"useLearned": sc["learnedMinusRaw"][2] < 0,
+            "beatsMarket": sc["learnedMinusMarket"][2] < 0,
+            "edgeProven": live["n"] >= RULES["promotion"]["minWindows"] and live["roi"][1] > 0}
+    rep["model"] = {"score": sc, "byTf": {str(tf): score([s for s in T if s["tf"] == tf]) for tf in SNAPS},
+                    "bands": bands(T), "variants": vs, "gate": gate}
+    wl, wa = fit_both(S)
+    dump("report.json", rep)
+    dump("weights.json", {"schema": 3, "updated": stamp, "synthetic": synthetic, "windows": nwin(S), "samples": len(S),
+                          "features": FEATURES, "w": [round(v, 5) for v in wl],
+                          "anchorFeatures": ANCHOR, "anchor": [round(v, 5) for v in wa], "useLearned": gate["useLearned"]})
+    print(json.dumps({"score": sc, "gate": gate, "live": live}))
+
+def fixtures():
+    rnd = random.Random(7); out = []
+    for _ in range(60):
+        p = 50000.; c = []
+        for i in range(67):
+            o = p; p *= math.exp(rnd.gauss(0, .0004)); c.append({"t": i * 60, "lo": min(o, p) * .9999, "hi": max(o, p) * 1.0001, "o": o, "c": p, "v": rnd.uniform(1, 9)})
+        tf = rnd.choice((300, 900)); left = rnd.choice(SNAPS[tf] + (35, 20)); K = p * math.exp(rnd.gauss(0, .0008)); m = rnd.uniform(.03, .97); off = rnd.random() < .7
+        wl = [rnd.gauss(0, .5) for _ in FEATURES]; wa = [rnd.gauss(0, .3) for _ in ANCHOR]
+        r = raw_model(c, p, K, left, tf, off)
+        out.append({"c": c, "price": p, "K": K, "left": left, "tf": tf, "off": off, "mkt": m, "wl": wl, "wa": wa,
+                    "raw": r["raw"], "live": p_live(wl, r, m, tf), "anchor": p_anchor(wa, r, m, tf)})
     print(json.dumps(out))
 
 if __name__ == "__main__":
-    main()
+    fixtures() if "--fixtures" in sys.argv else main()
