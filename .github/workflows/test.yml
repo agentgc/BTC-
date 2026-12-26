@@ -1,7 +1,7 @@
 name: Tests
 on:
   push:
-    paths: ["js/**", "learn/train.py", "rules.json", "tests/**"]
+    paths: ["js/**", "learn/train.py", "rules.json", "original.json", "tests/**"]
   workflow_dispatch:
 permissions:
   contents: read
@@ -13,3 +13,4 @@ jobs:
       - uses: actions/checkout@v4
       - run: node --test tests/*.mjs
       - run: python3 tests/null_world.py 3
+      - run: python3 tests/old_trainer_parity.py
