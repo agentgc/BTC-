@@ -1,4 +1,5 @@
 import * as C from './core.js';
+import { originalCall } from './original.js'; // shadow only
 const $ = (s, r = document) => r.querySelector(s), K = 'ledger3';
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 const usd = (x, d = 2) => x == null ? '–' : (x < 0 ? '-$' : '$') + Math.abs(x).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
@@ -23,14 +24,14 @@ const legacy = read('ledger', null)?.trades?.length || 0; // old-version bets st
 const S = { bank: 100, risk: 2, maxStake: 5, dayLoss: 10, ...read('settings3', {}) };
 
 /* ---------- rules, shared learning, report ---------- */
-let R = null, W = null, REP = null; const files = { rules: 'loading', weights: 'loading', report: 'loading' };
+let R = null, W = null, REP = null, O = null, gate = { no: 'Loading rules…' }; const files = { rules: 'loading', weights: 'loading', report: 'loading', original: 'loading' };
 async function loadShared() {
   const q = '?t=' + Math.floor(Date.now() / 6e5);
-  await Promise.all([['rules', d => R = d], ['weights', d => W = d], ['report', d => REP = d]].map(async ([n, set]) => { try { set(await getJson(n + '.json' + q)); files[n] = 'ok'; } catch { files[n] = 'failed'; } })); renderPanels();
+  await Promise.all([['original', d => O = d], ['rules', d => { R = d; gate = C.ruleGate(d); }], ['weights', d => W = d], ['report', d => REP = d]].map(async ([n, set]) => { try { set(await getJson(n + '.json' + q)); files[n] = 'ok'; } catch { files[n] = 'failed'; } })); renderPanels();
 }
 
 /* ---------- prices ---------- */
-const F = { Coinbase: {}, Kraken: {}, Bitstamp: {} }, med = []; let candles = [], candlesAt = 0;
+const F = { Coinbase: {}, Kraken: {}, Bitstamp: {} }, med = [], flow = []; let candles = [], candlesAt = 0;
 function socket(url, sub, onMsg, ping) {
   let w, wait = 1000, last = 0, dead = false, timer;
   const open = () => { if (dead) return; try { w = new WebSocket(url); } catch { return again(); }
@@ -45,7 +46,7 @@ const tick = (n, p) => { p = +p; if (p > 0) { F[n].p = p; F[n].t = now(); } };
 socket('wss://ws-feed.exchange.coinbase.com', { type: 'subscribe', product_ids: ['BTC-USD'], channels: ['ticker'] }, d => { if (d.type !== 'ticker') return; tick('Coinbase', d.price);
   if (d.time) { skews.push(Date.parse(d.time) - Date.now()); if (skews.length > 30) skews.shift(); const m = [...skews].sort((a, b) => a - b)[skews.length >> 1]; skew = Math.abs(m) > 1500 ? m : 0; } });
 socket('wss://ws.kraken.com/v2', { method: 'subscribe', params: { channel: 'ticker', symbol: ['BTC/USD'], event_trigger: 'bbo' } }, d => { const x = d.channel === 'ticker' && d.data?.[0]; if (x) tick('Kraken', x.bid && x.ask ? (x.bid + x.ask) / 2 : x.last); });
-socket('wss://ws.bitstamp.net', { event: 'bts:subscribe', data: { channel: 'live_trades_btcusd' } }, d => { if (d.event === 'trade') tick('Bitstamp', d.data?.price); });
+socket('wss://ws.bitstamp.net', { event: 'bts:subscribe', data: { channel: 'live_trades_btcusd' } }, d => { if (d.event === 'trade') { tick('Bitstamp', d.data?.price); const q = +d.data?.amount * (+d.data?.type ? -1 : 1); if (Number.isFinite(q)) flow.push({ t: now(), q }); } });
 const fresh = () => Object.values(F).filter(f => f.p && now() - f.t < 2500).map(f => f.p).sort((a, b) => a - b);
 const median = v => v.length ? (v[(v.length - 1) >> 1] + v[v.length >> 1]) / 2 : null;
 async function loadCandles() { try { const c = await getJson('https://api.exchange.coinbase.com/products/BTC-USD/candles?granularity=60'); if (!Array.isArray(c)) throw 0; candles = c.map(r => ({ t: r[0], lo: r[1], hi: r[2], o: r[3], c: r[4], v: r[5] })).sort((a, b) => a.t - b.t); candlesAt = now(); } catch { /* stale state shows on the chip */ } }
@@ -83,6 +84,8 @@ function view(m) {
   const x = { left, md, strike, official, feeds: v.length, spread: v.length > 1 ? (v.at(-1) - v[0]) / md : null, quotes: { Up: quote(m, 'Up'), Down: quote(m, 'Down') } };
   x.mkt = x.quotes.Up ? (x.quotes.Up.ask + x.quotes.Up.bid) / 2 : null;
   const done = candles.filter(c => c.t + 60 <= now() / 1000); x.candlesOk = done.length >= 66 && now() / 1000 - done.at(-1).t < 200;
+  // x.o is the shadow original. It never enters x.p, which is all the buy decision reads. An error in it cannot stop the page.
+  if (md && strike && left > 0) try { x.o = originalCall({ now: now(), end: m.end, tf: m.tf, K: strike, official, md, med, flow, flowFresh: now() - F.Bitstamp.t < 2000, hist: candles, mkt: x.mkt, prev: L.windows.find(w => w.slug.startsWith(`btc-updown-${m.tf / 60}m-`))?.out }, O); } catch (e) { x.o = null; console.warn('shadow original', e); }
   if (!md || !strike || !x.candlesOk || left <= 0) return x;
   let fwd = md; if (left < 60) { const s = med.filter(a => a.t >= (m.end - 60) * 1000), w = (60 - left) / 60; if (s.length < (60 - left) * .6) { x.gap = true; return x; } fwd = w * s.reduce((a, b) => a + b.p, 0) / s.length + (1 - w) * md; }
   const r = C.rawModel(done, md, strike, left, m.tf, official, fwd); if (!r) return x;
@@ -91,14 +94,20 @@ function view(m) {
 const inputs = (m, x, model, dollars) => ({ pUp: x.p?.[model] ?? null, official: x.official, quotes: x.quotes, rate: m.rate, left: x.left, tf: m.tf, feeds: x.feeds, spread: x.spread, dollars });
 
 /* ---------- betting and logging ---------- */
+// One graded call per window, all models at the same second: 2:00 left (5m), 4:00 left (15m).
+async function logCall(m, x) {
+  const at = m.tf === 300 ? 120 : 240; if (x.left > at || x.left <= at - 4 || L.obs[m.slug] || !(x.p || x.o)) return;
+  await tx(l => { l.obs[m.slug] ??= { orig: x.o?.p ?? null, raw: x.p?.raw ?? null, learned: x.p?.learned ?? null, mkt: x.mkt }; });
+}
 async function act(m, x) {
+  await logCall(m, x);
   if (!R || !x.p) return x.d = { no: files.rules === 'failed' ? 'Rules file failed to load.' : m.err || (x.gap ? 'Page was asleep. Skipping this finish.' : !x.feeds ? 'Connecting to prices…' : !x.candlesOk ? 'Loading price history…' : !x.strike ? 'Waiting for the price to beat…' : 'Waiting for data…') };
   // shadow variants and the calibration sample: no money, one row per window
-  const rows = R.variants.filter(v => !L.shadow.some(s => s.v === v.id && s.slug === m.slug)).map(v => { const d = C.decide(inputs(m, x, C.ruleFor(R, v).model, 5), C.ruleFor(R, v)); return d.no ? null : { v: v.id, ver: R.version, slug: m.slug, side: d.side, cost: +d.cost.toFixed(5), edge: +d.edge.toFixed(4) }; }).filter(Boolean);
-  const at = m.tf === 300 ? 120 : 240, obs = x.mkt != null && x.left <= at && x.left > at - 4 && !L.obs[m.slug] ? { raw: x.p.raw, learned: x.p.learned, mkt: x.mkt } : null;
+  const rows = R.variants.filter(v => !L.shadow.some(s => s.v === v.id && s.slug === m.slug)).map(v => { const rule = C.ruleFor(R, v), d = C.decide({ ...inputs(m, x, rule.model, 5), ...(rule.model === 'original' && { pUp: x.o?.p ?? null }) }, rule); return d.no ? null : { v: v.id, ver: R.version, slug: m.slug, side: d.side, cost: +C.gradeCost(d, rule, R, m.rate).toFixed(5), edge: +d.edge.toFixed(4) }; }).filter(Boolean);
   const sd = m.est && (m.ptb || m.prev) && !m.estLogged ? { slug: m.slug, d: m.est - (m.ptb || m.prev) } : null;
-  if (rows.length || obs || sd) { if (sd) m.estLogged = 1; await tx(l => { for (const r of rows) if (!l.shadow.some(s => s.v === r.v && s.slug === r.slug)) l.shadow.push(r); if (obs) l.obs[m.slug] ??= obs; if (sd && !l.strikes.some(s => s.slug === sd.slug)) l.strikes.push(sd); C.prune(l, now()); }); }
-  const base = { slug: m.slug, tf: m.tf, end: m.end, official: x.official, strike: x.strike, left: Math.round(x.left), raw: x.p.raw, mkt: x.mkt, ver: R.version };
+  if (rows.length || sd) { if (sd) m.estLogged = 1; await tx(l => { for (const r of rows) if (!l.shadow.some(s => s.v === r.v && s.slug === r.slug)) l.shadow.push(r); if (sd && !l.strikes.some(s => s.slug === sd.slug)) l.strikes.push(sd); C.prune(l, now()); }); }
+  if (gate.no) return x.d = gate;
+  const base = { model: 'live', slug: m.slug, tf: m.tf, end: m.end, official: x.official, strike: x.strike, left: Math.round(x.left), raw: x.p.raw, mkt: x.mkt, ver: R.version };
   const shot = C.armedShot(L, m.slug, now());
   if (shot) { // one-time trigger: skips the edge test, never the guardrails or the price band
     const q = C.sideQuote(shot.side, x.p.live, x.quotes[shot.side], m.rate, R.live, shot.stake);
@@ -138,7 +147,7 @@ function render(m, x) {
   D(c.proj, x.r ? `Projected end ${usd(x.r.fwd)}` : 'Projected end –'); D(c.range, x.r ? `68% range ${usd(x.lo, 0)} to ${usd(x.hi, 0)}` : '');
   const need = R ? R.live.minEdge + (x.official ? 0 : R.live.estExtra) : null;
   setHtml(c.edges, R ? table(['Up', 'Down'].map(s => { const q = C.sideQuote(s, p, x.quotes[s], m.rate, R.live, 5); return [s, cents(q?.ask), q?.fill ? cents(q.cost) : '–', q?.fill ? `<span class="${q.edge >= need ? 'good' : ''}">${pts(q.edge)}</span>` : '–', '+' + (need * 100).toFixed(0)]; }), ['Side', 'Ask', 'All-in cost', 'Edge', 'Need']) : '');
-  if (c.nums.parentElement.open) setHtml(c.nums, table([['Price to beat', usd(x.strike)], ['BTC now', usd(x.md)], ['Distance', x.md && x.strike ? usd(x.md - x.strike) : '–'], ['Market P(Up)', pct(x.mkt)], ['Raw model', pct(x.p?.raw)], ['Learned model', x.p?.learned == null ? 'not loaded' : pct(x.p.learned) + (W.useLearned ? '' : ' (off)')], ['Market-anchored (shadow)', pct(x.p?.anchor)], ['Fee rate', m.rate ?? '–']]) + `<small>${esc(m.rules)}</small>`);
+  if (c.nums.parentElement.open) setHtml(c.nums, table([['Price to beat', usd(x.strike)], ['BTC now', usd(x.md)], ['Distance', x.md && x.strike ? usd(x.md - x.strike) : '–'], ['Market P(Up)', pct(x.mkt)], ['Raw model', pct(x.p?.raw)], ['Learned model', x.p?.learned == null ? 'not loaded' : pct(x.p.learned) + (W.useLearned ? '' : ' (off)')], ['Original pre-v3 (shadow)', pct(x.o?.p)], ['Market-anchored (shadow)', pct(x.p?.anchor)], ['Fee rate', m.rate ?? '–']]) + `<small>${esc(m.rules)}</small>`);
   draw(c.cv, m, x);
 }
 function draw(cv, m, x) {
@@ -165,14 +174,24 @@ function verdict() { const m = model(); if (files.report === 'loading') return '
   if (!m.gate.beatsMarket) return "Paper only. No edge proven: the model does not beat Polymarket's own price."; if (!m.gate.edgeProven) return 'Paper only. No edge proven after costs.'; return 'Paper only. Passes the backtest. Live results still have to confirm it.'; }
 function renderPanels() {
   if (!R) { setHtml($('#honest'), `<p class="load">${files.rules === 'failed' ? 'Rules failed to load. Refresh to retry.' : 'Loading…'}</p>`); return; }
-  $('#verdict').textContent = verdict(); const m = model(), sc = m?.score, T = L.trades.filter(t => t.out && t.kind === 'rule'), ts = C.betStats(T.map(t => ({ win: +(t.side === t.out), cost: t.cost }))), est = T.filter(t => !t.official).length, b = C.obsBrier(L), vs = C.variantStats(L, R), live = vs[0], P = R.promotion.minWindows, miss = L.strikes.map(s => Math.abs(s.d));
+  $('#verdict').textContent = verdict(); const m = model(), sc = m?.score, T = L.trades.filter(t => t.out && t.kind === 'rule'), ts = C.betStats(T.map(t => ({ win: +(t.side === t.out), cost: t.cost }))), est = T.filter(t => !t.official).length, b = C.obsBrier(L), og = C.originalTotals(L), vs = C.variantStats(L, R), live = vs[0], P = R.promotion.minWindows, miss = L.strikes.map(s => Math.abs(s.d));
   const stamp = W?.schema === 3 && W.updated, stale = stamp && Date.now() - Date.parse(stamp) > 3 * 36e5, B = x => x == null ? '–' : x.toFixed(4), tile = (k, v, s, c = '') => `<div class="tile"><small>${k}</small><b class="${c}">${v}</b><small>${s}</small></div>`;
   setHtml($('#honest'), `<div class="tiles">${tile('Settled bets here', ts.n, ts.n < P ? `too few: need ${P}+` : `${est} on estimated strikes`, ts.n < P ? 'gold' : '')}${tile('Win rate here', pct(ts.win), ts.n ? `needed ${pct(ts.need)} to break even` : 'no bets settled')}${tile('Last retrain', stamp ? ago(stamp) : 'pending', files.weights === 'failed' ? 'file failed to load' : !stamp ? 'waiting for the hourly job' : stale ? 'late: check Actions' : `${(W.windows || 0).toLocaleString()} windows, learning ${W.useLearned ? 'on' : 'off'}`, stale || !stamp ? 'gold' : '')}${tile('Estimated strikes', miss.length ? usd(miss.reduce((a, x) => a + x, 0) / miss.length) : '–', miss.length ? `average miss, ${miss.length} windows` : 'average miss, none yet')}</div>`
-    + `<p><b>Brier score</b> <small>lower is better. The model must beat "Market" to have an edge.</small></p>` + table([['Shared holdout', sc ? sc.windows.toLocaleString() : 0, B(sc?.raw), B(sc?.learned), B(sc?.market)], ['Seen on this device', b.n, B(b.raw), b.nLearned ? B(b.learned) + ` <small>n=${b.nLearned}</small>` : '–', B(b.market)]], ['', 'Windows', 'Raw', 'Learned', 'Market'])
+    + duel(m, B) + `<p><small>Original on this device: ${og.made} calls, ${og.graded} graded${og.graded ? `, ${pct(og.acc)} right, Brier ${B(og.brier)}` : ''}. Shadow only, never a BUY.</small></p>`
+    + `<details><summary>By window length, raw v3 model, recent calls</summary>` + table([...(m ? [300, 900].map(t => duelRow(`${t / 60}m <small>backtest</small>`, m.byTf[t], B)) : []), ...[300, 900].map(t => duelRow(`${t / 60}m <small>this device</small>`, C.duelStats(L, [t]), B))], duelHead) + table([['Raw v3, backtest', sc ? sc.windows.toLocaleString() : 0, B(sc?.raw)], ['Raw v3, this device', b.n, B(b.raw)]], ['', 'Windows', 'Brier'])
+      + (L.calls.length ? table(L.calls.slice(0, 20).map(c => { const [, , tf, s] = c.slug.split('-'); return [`${ct(+s * 1000)} ${tf}`, pct(c.orig, 0), pct(c.learned, 0), pct(c.mkt, 0), `<span class="${(c.orig >= .5) === (c.out === 'Up') ? 'good' : 'bad'}">${esc(c.out)}</span>`]; }), ['P(Up), window CT', 'Original', 'Learned', 'Market', 'Result']) : '') + '</details>'
     + `<p><b>Results by edge</b> <small>edge points claimed at entry, held to settlement</small></p>` + table([...C.tradeBands(L).map(x => statRow(bandName(x) + ' <small>live</small>', x)), ...(m?.bands || []).map(x => statRow(bandName(x) + ' <small>backtest</small>', x))], statHead)
-    + `<details><summary>Rule tests (no bets placed)</summary>` + table(vs.flatMap((v, i) => [statRow(esc(v.name) + ' <small>live</small>' + (C.promotable(v, live, R) ? ' <span class="good">ready to review</span>' : ''), v), ...(m ? [statRow('<small>backtest</small>', m.variants[i] || {})] : [])]), statHead) + `<small>A test needs ${P}+ windows, a range above zero and a better return than the live rule before it is worth adopting.</small></details>`
+    + `<details><summary>Rule tests (no bets placed)</summary>` + table(vs.flatMap((v, i) => [statRow(esc(v.name) + ' <small>live</small>' + (C.promotable(v, live) ? ' <span class="good">ready to review</span>' : ''), v), ...(m ? [statRow('<small>backtest</small>', m.variants[i] || {})] : [])]), statHead) + `<small>A test needs ${P}+ windows, a return clearly above zero after allowing for ${vs.length} tests, and a better return than the live rule. A changed buy rule without that turns bets off.</small></details>`
     + (REP?.market ? `<details><summary>Is Polymarket already right? (${(REP.market.windows[300] + REP.market.windows[900]).toLocaleString()} windows)</summary>` + table(REP.market.bands.map(x => statRow(`${x.tf / 60}m, any side ${Math.round(x.lo * 100)}–${Math.round(x.hi * 100)}¢`, x)), statHead) + '<small>Buying blindly at market price, after fee and 1¢ slippage. About zero before costs means the price is fair.</small></details>' : ''));
   renderContest(); renderLedger();
+}
+const duelHead = ['', 'Windows', 'Original', 'Learned', 'Market'];
+const duelRow = (n, s, B) => { const c = k => s?.windows && s[k] != null ? `${B(s[k])}<br><small>${pct(s['acc_' + k])}</small>` : '–'; return [n, (s?.windows || 0).toLocaleString(), c('original'), c('learned'), c('market')]; };
+function duel(m, B) {
+  const src = [['Backtest', m?.score], ['Since v3', m?.forward], ['This device', C.duelStats(L)]], gap = (s, k) => !s?.windows || !s[k] ? '–' : s.windows < C.PROOF.minWindows ? '<small>too few</small>' : `<span class="${s[k][2] < 0 ? 'good' : s[k][1] > 0 ? 'bad' : ''}">${s[k][0].toFixed(4)}</span><br><small>${s[k][1].toFixed(4)} to ${s[k][2].toFixed(4)}</small>`;
+  return `<p><b>Original vs Learned vs Market</b> <small>Brier score, lower is better. Direction accuracy underneath.</small></p>` + table(src.map(([n, s]) => duelRow(n, s, B)), duelHead)
+    + `<p><b>Gap in Brier</b> <small>below zero: the first one is better. 95% range.</small></p>` + table([['Learned − Original', 'learnedMinusOriginal'], ['Original − Market', 'originalMinusMarket'], ['Learned − Market', 'learnedMinusMarket']].map(([n, k]) => [n, ...src.map(([, s]) => gap(s, k))]), ['', ...src.map(s => s[0])])
+    + `<small>${m && !m.score.original ? 'Original scores appear after the next hourly retrain. ' : ''}Backtest: the old recipe, refit only on earlier windows. Since v3: the frozen original on windows it never saw. Both use several checks per window, so compare across a row, not down a column.</small>`;
 }
 let formKey = null;
 function renderContest() {
@@ -187,7 +206,7 @@ function renderLedger() { const b = C.balances(L, 'practice', S.bank), T = [...L
 function renderFeeds() {
   const chip = (n, c, t) => `<span class="chip ${c}">${n} ${t}</span>`, f = Object.entries(F).map(([n, f]) => !f.p ? chip(n, '', 'connecting') : now() - f.t < 2500 ? chip(n, 'ok', 'live') : chip(n, 'warn', 'quiet'));
   const old = candles.length && now() / 1000 - candles.at(-1).t > 200, bk = Object.values(M).some(m => quote(m, 'Up')), er = Object.values(M).some(m => m.err);
-  f.push(chip('History', !candles.length ? '' : old ? 'err' : 'ok', !candles.length ? 'loading' : old ? 'stale' : 'live'), chip('Polymarket', er ? 'err' : bk ? 'ok' : '', er ? 'error' : bk ? 'live' : 'loading')); if (files.weights === 'failed' || files.report === 'failed') f.push(chip('Learning', 'err', 'failed')); setHtml($('#feeds'), f.join(''));
+  f.push(chip('History', !candles.length ? '' : old ? 'err' : 'ok', !candles.length ? 'loading' : old ? 'stale' : 'live'), chip('Polymarket', er ? 'err' : bk ? 'ok' : '', er ? 'error' : bk ? 'live' : 'loading')); if (files.weights === 'failed' || files.report === 'failed' || files.original === 'failed') f.push(chip('Learning', 'err', 'failed')); setHtml($('#feeds'), f.join(''));
   const a = $('#alert'), msg = !storageOk ? 'This browser is not saving data (private mode or full storage). Bets are off.' : skew ? `Your device clock is off by ${Math.round(Math.abs(skew) / 1000)}s. Corrected here; fix it in settings.` : performance.now() > 20000 && !fresh().length ? 'No live prices. A network, VPN or ad blocker may be blocking the exchanges.' : ''; a.hidden = !msg; if (a.textContent !== msg) a.textContent = msg;
 }
 
@@ -212,7 +231,7 @@ document.addEventListener('click', e => { const b = e.target.closest('[data-act]
 let running = false;
 async function loop() {
   if (running) return; running = true;
-  try { const p = median(fresh()); if (p) med.push({ t: now(), p }); while (med.length > 400) med.shift();
+  try { const p = median(fresh()); if (p) med.push({ t: now(), p }); while (med.length > 3700) med.shift(); while (flow.length && flow[0].t < now() - 60000) flow.shift();
     for (const tf of [300, 900]) { market(tf); const m = M[tf], x = view(m); await act(m, x); if (!document.hidden) render(m, x); }
     await exits(); if (!document.hidden) { renderFeeds(); renderContest(); }
   } catch (e) { console.error(e); const a = $('#alert'); a.hidden = false; a.textContent = 'Something broke: ' + e.message + '. Refresh the page.'; } finally { running = false; }

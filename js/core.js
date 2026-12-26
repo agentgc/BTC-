@@ -54,6 +54,19 @@ export function predict(r, mkt, tf, W) {
   return { raw: r.raw, learned, anchor: have ? pAnchor(W.anchor, r, mkt, tf) : null, favorite: mkt, live: have && W.useLearned ? learned : r.raw };
 }
 
+/* ---------- mechanical locks on the buy rule ---------- */
+// The live rule in rules.json must equal this one, or be a shadow test that passed. Otherwise the page places no bets.
+export const APPROVED = Object.freeze({ model: 'live', minEdge: .07, estExtra: .02, lo: .4, hi: .85, slip: .01, maxSpread: .0301, minLeft: 20, minElapsed: 15, minFeeds: 2, maxFeedSpread: .002 });
+export const PROOF = Object.freeze({ minWindows: 300, z: 2.73 }); // 2.73: 95% confidence spread over 8 rule tests
+export function ruleGate(R) {
+  const no = why => ({ no: 'Bets off: ' + why }), same = (a, b) => Object.keys(APPROVED).every(k => a[k] === b[k]);
+  if (!R?.live) return no('no rules loaded.'); if (R.live.model === 'original') return no('the original model is shadow only.');
+  if (same(R.live, APPROVED)) return {}; const a = R.adopted, v = a && R.variants.find(v => v.id === a.id);
+  if (!v || !same({ ...APPROVED, ...v }, R.live)) return no('the buy rule was changed without a matching rule test.');
+  if (!(a.n >= PROOF.minWindows) || !(a.roi?.[1] > 0)) return no('the new buy rule has not passed its shadow test.');
+  return {};
+}
+
 /* ---------- decision ---------- */
 // Average price to spend `dollars` walking up the asks [[price,size],...]; null if the book is too thin.
 export function walkAsk(asks, dollars) {
@@ -62,6 +75,8 @@ export function walkAsk(asks, dollars) {
   return null;
 }
 export const ruleFor = (R, v = {}) => ({ ...R.live, ...v });
+// Every rule test is charged the same real cost, whatever cost its own decision assumed.
+export const gradeCost = (d, rule, R, rate) => { const f = Math.min(d.fill - rule.slip + R.live.slip, .999); return f + fee(f, rate); };
 // Edge = model probability - (fill price incl. depth + slippage) - fee
 export function sideQuote(side, pUp, q, rate, rule, dollars) {
   if (!q || pUp == null || rate == null) return null;
@@ -92,11 +107,11 @@ export function decide(i, rule) { // i: {pUp, official, quotes, rate, left, tf, 
 }
 
 /* ---------- ledger + guardrails ---------- */
-export const emptyLedger = () => ({ v: 3, trades: [], shadow: [], obs: {}, windows: [], strikes: [], contests: [], active: null, agg: {}, brier: {} });
+export const emptyLedger = () => ({ v: 3, trades: [], shadow: [], obs: {}, windows: [], strikes: [], contests: [], active: null, agg: {}, brier: {}, duel: {}, calls: [] });
 export function fixLedger(L) { // tolerate missing or damaged fields
   const e = emptyLedger(); if (!L || typeof L !== 'object') return e;
-  for (const k of ['trades', 'shadow', 'windows', 'strikes', 'contests']) e[k] = Array.isArray(L[k]) ? L[k] : [];
-  for (const k of ['agg', 'brier']) if (L[k] && typeof L[k] === 'object') e[k] = L[k];
+  for (const k of ['trades', 'shadow', 'windows', 'strikes', 'contests', 'calls']) e[k] = Array.isArray(L[k]) ? L[k] : [];
+  for (const k of ['agg', 'brier', 'duel']) if (L[k] && typeof L[k] === 'object') e[k] = L[k];
   e.obs = L.obs && typeof L.obs === 'object' && !Array.isArray(L.obs) ? L.obs : {}; e.active = e.contests.some(c => c.id === L.active) ? L.active : null; return e;
 }
 export const isOpen = t => t.pl == null; // stays open until paid out, not just until the clock ends
@@ -137,6 +152,7 @@ export const lossToday = (L, now) => -L.trades.filter(t => t.acct === 'practice'
 // THE ONLY way a bet enters the ledger. Call it on freshly loaded state while holding the storage lock.
 export function placeBet(L, bet, { S, now }) {
   const no = why => ({ no: why });
+  if (bet.model !== 'live') return no('Shadow models cannot place bets.');
   const o = openBet(L); if (o) return no(`Bet open: ${o.side} in the ${o.tf / 60}m window.`);
   if (!(bet.stake >= 1) || !(bet.cost > 0 && bet.cost < 1)) return no('Stake is under $1 after limits.');
   const id = `${bet.kind}:${bet.slug}:${acctOf(L)}` + (bet.shot ? ':' + bet.shot : '');
@@ -190,12 +206,29 @@ export function settleWindow(L, slug, out, final, now) {
   const o = L.obs[slug];
   if (o) {
     const b = L.brier, y = +(out === 'Up'), add = (k, p) => { b[k] = (b[k] || 0) + (p - y) ** 2; };
-    b.n = (b.n || 0) + 1; add('raw', o.raw); add('market', o.mkt);
-    if (o.learned != null) { b.nLearned = (b.nLearned || 0) + 1; add('learned', o.learned); add('rawSame', o.raw); }
-    delete L.obs[slug];
+    if (o.raw != null && o.mkt != null) { b.n = (b.n || 0) + 1; add('raw', o.raw); add('market', o.mkt); }
+    if (o.raw != null && o.learned != null) { b.nLearned = (b.nLearned || 0) + 1; add('learned', o.learned); add('rawSame', o.raw); }
+    gradeDuel(L, slug, o, y, out, now); delete L.obs[slug];
   }
   if (!L.windows.some(w => w.slug === slug)) L.windows = [{ slug, out, final }, ...L.windows].slice(0, 20);
 }
+// Original vs learned vs market: same window, same second. The original's own total also counts windows where another was missing.
+const PAIRS = [['learned', 'orig'], ['orig', 'mkt'], ['learned', 'mkt']];
+function gradeDuel(L, slug, o, y, out, now) {
+  const D = L.duel, tf = parseInt(slug.split('-')[2]) * 60, sq = p => (p - y) ** 2, hit = p => +((p >= .5) === !!y);
+  if (o.orig != null) { const a = D.all ??= { n: 0, b: 0, h: 0 }; a.n++; a.b += sq(o.orig); a.h += hit(o.orig); L.calls = [{ slug, orig: o.orig, learned: o.learned, mkt: o.mkt, out, at: now }, ...L.calls].slice(0, 100); }
+  if ([o.orig, o.learned, o.mkt].some(p => p == null)) return;
+  const g = D[tf] ??= { n: 0 }, add = (k, v) => { g[k] = (g[k] || 0) + v; }; g.n++;
+  for (const k of ['orig', 'learned', 'mkt']) { add('b_' + k, sq(o[k])); add('h_' + k, hit(o[k])); }
+  for (const [a, b] of PAIRS) { const d = sq(o[a]) - sq(o[b]); add(`d_${a}_${b}`, d); add(`q_${a}_${b}`, d * d); }
+}
+export function duelStats(L, tfs = [300, 900]) { // same shape as the scores in report.json
+  const g = {}; for (const t of tfs) for (const [k, v] of Object.entries(L.duel[t] || {})) g[k] = (g[k] || 0) + v;
+  const n = g.n || 0; if (!n) return { windows: 0 };
+  const gap = (a, b) => { const m = g[`d_${a}_${b}`] / n, h = n > 1 ? 1.96 * Math.sqrt(Math.max(0, g[`q_${a}_${b}`] - n * m * m) / (n - 1) / n) : 1; return [m, m - h, m + h]; };
+  return { windows: n, original: g.b_orig / n, acc_original: g.h_orig / n, learned: g.b_learned / n, acc_learned: g.h_learned / n, market: g.b_mkt / n, acc_market: g.h_mkt / n, learnedMinusOriginal: gap('learned', 'orig'), originalMinusMarket: gap('orig', 'mkt'), learnedMinusMarket: gap('learned', 'mkt') };
+}
+export const originalTotals = L => { const a = L.duel.all || { n: 0 }, wait = Object.values(L.obs).filter(o => o.orig != null).length; return { made: a.n + wait, graded: a.n, brier: a.n ? a.b / a.n : null, acc: a.n ? a.h / a.n : null }; };
 export function prune(L, now) { // drop unbet observations that never resolved; bets are never dropped
   const old = slug => +slug.split('-')[3] * 1000 < now - 1728e5;
   L.shadow = L.shadow.filter(s => !old(s.slug)); for (const k of Object.keys(L.obs)) if (old(k)) delete L.obs[k];
@@ -216,4 +249,4 @@ export function tradeBands(L) {
 }
 export function obsBrier(L) { const b = L.brier, d = (k, n) => b[n] ? b[k] / b[n] : null; return { n: b.n || 0, raw: d('raw', 'n'), market: d('market', 'n'), nLearned: b.nLearned || 0, learned: d('learned', 'nLearned'), rawSame: d('rawSame', 'nLearned') }; }
 export const variantStats = (L, R) => R.variants.map(v => ({ id: v.id, name: v.name, ...aggStats(L.agg[v.id + '@' + R.version]) }));
-export const promotable = (s, live, R) => s.id !== 'live' && s.n >= R.promotion.minWindows && s.roi[1] > 0 && live?.n > 0 && s.roi[0] > live.roi[0];
+export const promotable = (s, live) => s.id !== 'live' && s.id !== 'original' && s.n >= PROOF.minWindows && s.roi[0] - (s.roi[0] - s.roi[1]) * PROOF.z / 1.96 > 0 && live?.n > 0 && s.roi[0] > live.roi[0];
