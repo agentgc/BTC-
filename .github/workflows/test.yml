@@ -1,0 +1,15 @@
+name: Tests
+on:
+  push:
+    paths: ["js/**", "learn/train.py", "rules.json", "tests/**"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: node --test tests/*.mjs
+      - run: python3 tests/null_world.py 3
