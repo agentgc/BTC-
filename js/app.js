@@ -1,4 +1,4 @@
-import * as C from './core.js';
+import * as C from './core.js?v=4.1.0';
 const $ = (s, r = document) => r.querySelector(s), K = 'ledger3';
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 const usd = (x, d = 2) => x == null ? '–' : (x < 0 ? '-$' : '$') + Math.abs(x).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
@@ -45,13 +45,6 @@ socket('wss://ws-feed.exchange.coinbase.com', { type: 'subscribe', product_ids: 
   if (d.time) { skews.push(Date.parse(d.time) - Date.now()); if (skews.length > 30) skews.shift(); const m = [...skews].sort((a, b) => a - b)[skews.length >> 1]; skew = Math.abs(m) > 1500 ? m : 0; } });
 socket('wss://ws.kraken.com/v2', { method: 'subscribe', params: { channel: 'ticker', symbol: ['BTC/USD'], event_trigger: 'bbo' } }, d => { const x = d.channel === 'ticker' && d.data?.[0]; if (x) tick('Kraken', x.bid && x.ask ? (x.bid + x.ask) / 2 : x.last); });
 socket('wss://ws.bitstamp.net', { event: 'bts:subscribe', data: { channel: 'live_trades_btcusd' } }, d => { if (d.event === 'trade') { tick('Bitstamp', d.data?.price); const q = +d.data?.amount * (+d.data?.type ? -1 : 1); if (Number.isFinite(q)) flow.push({ t: now(), q }); } });
-// The hourly market settles on Binance's BTC/USDT one-hour candle, so that card uses Binance alone.
-const BIN = { p: 0, t: 0, open: 0, start: 0, c: [] };
-const binKline = (t, o, c) => { if (+c > 0) { BIN.p = +c; BIN.t = now(); BIN.open = +o; BIN.start = t / 1000; } };
-socket('wss://data-stream.binance.vision/ws/btcusdt@kline_1h', { method: 'LIST_SUBSCRIPTIONS', id: 1 }, d => { if (d.k) binKline(d.k.t, d.k.o, d.k.c); });
-const BAPI = 'https://data-api.binance.vision/api/v3/klines?symbol=BTCUSDT&interval=';
-async function pollBinance() { if (document.hidden || now() - BIN.t < 4000) return; try { const k = await getJson(BAPI + '1h&limit=1', 3000); binKline(k[0][0], k[0][1], k[0][4]); } catch { /* the card says so */ } }
-async function loadBinance() { try { BIN.c = (await getJson(BAPI + '1m&limit=130')).map(k => ({ t: k[0] / 1000, o: +k[1], hi: +k[2], lo: +k[3], c: +k[4], v: +k[5] })); } catch { /* the card says so */ } }
 const fresh = () => Object.values(F).filter(f => f.p && now() - f.t < 2500).map(f => f.p).sort((a, b) => a - b);
 const median = v => v.length ? (v[(v.length - 1) >> 1] + v[v.length >> 1]) / 2 : null;
 async function loadCandles() { try { const c = await getJson('https://api.exchange.coinbase.com/products/BTC-USD/candles?granularity=60'); if (!Array.isArray(c)) throw 0; candles = c.map(r => ({ t: r[0], lo: r[1], hi: r[2], o: r[3], c: r[4], v: r[5] })).sort((a, b) => a.t - b.t); candlesAt = now(); } catch { /* stale state shows on the chip */ } }
@@ -63,15 +56,14 @@ const TFS = [300, 900, 3600], NAME = { 300: '5 minute', 900: '15 minute', 3600: 
 async function market(tf) {
   const start = Math.floor(now() / 1000 / tf) * tf; let m = M[tf];
   if (!m || m.start !== start) { m?.sock?.close(); m = M[tf] = { tf, start, end: start + tf, slug: slugOf(tf, start), book: {}, next: 0, fails: 0, estNext: 0 }; }
-  if (tf === 3600 && BIN.start === start && BIN.open) m.ptb = BIN.open;
-  if (m.busy) return; const t = now(), needM = (!m.ids || (tf !== 3600 && !m.ptb && !m.prev)) && t >= m.next, needE = tf !== 3600 && !m.ptb && !m.prev && !m.est && t >= m.estNext;
+  if (m.busy) return; const t = now(), needM = (!m.ids || (!m.ptb && !m.prev)) && t >= m.next, needE = !m.ptb && !m.prev && !m.est && t >= m.estNext;
   if (!needM && !needE) return; m.busy = true;
   if (needM) try {
     const e = await getJson(api + C.polySlug(m.slug)), k = e.markets[0], ids = JSON.parse(k.clobTokenIds), o = JSON.parse(k.outcomes);
-    if (tf !== 3600) m.ptb = +e.eventMetadata?.priceToBeat || null; m.rate = Number.isFinite(k.feeSchedule?.rate) ? k.feeSchedule.rate : null; m.minSize = k.orderMinSize || 5; m.rules = k.description;
+    m.ptb = +e.eventMetadata?.priceToBeat || null; m.rate = Number.isFinite(k.feeSchedule?.rate) ? k.feeSchedule.rate : null; m.minSize = k.orderMinSize || 5; m.rules = k.description;
     if (!m.ids) { m.ids = { Up: ids[o.indexOf('Up')], Down: ids[o.indexOf('Down')] }; stream(m); }
     m.fails = 0; m.err = null; m.next = now() + 5000;
-    if (!m.ptb && tf !== 3600) try { m.prev = +(await getJson(api + slugOf(tf, start - tf))).eventMetadata?.finalPrice || null; } catch { /* retried */ }
+    if (!m.ptb) try { m.prev = +(await getJson(api + C.polySlug(slugOf(tf, start - tf)))).eventMetadata?.finalPrice || null; } catch { /* retried */ }
   } catch (e) { m.fails++; m.err = 'Polymarket lookup failed. Retrying.'; m.next = now() + Math.min(2000 * 2 ** m.fails, 20000); }
   if (needE && !m.ptb && !m.prev) { m.estNext = now() + 10000; // settlement uses a 60s average, so estimate the strike the same way
     const a = med.filter(x => x.t > start * 1000 - 60000 && x.t <= start * 1000), h = candles.find(c => c.t === start - 60);
@@ -87,12 +79,12 @@ function quote(m, side) { const b = m.book[m.ids?.[side]]; if (!b || now() - b.t
 
 /* ---------- one view of a window ---------- */
 function view(m) {
-  const hr = m.tf === 3600, hist = hr ? BIN.c : candles, v = hr ? (now() - BIN.t < 8000 ? [BIN.p] : []) : fresh(), md = median(v), left = m.end - now() / 1000, strike = m.ptb || m.prev || m.est || null, official = !!(m.ptb || m.prev);
+  const v = fresh(), md = median(v), left = m.end - now() / 1000, strike = m.ptb || m.prev || m.est || null, official = !!(m.ptb || m.prev);
   const x = { left, md, strike, official, feeds: v.length, spread: v.length > 1 ? (v.at(-1) - v[0]) / md : null, quotes: { Up: quote(m, 'Up'), Down: quote(m, 'Down') } };
   x.mkt = x.quotes.Up ? (x.quotes.Up.ask + x.quotes.Up.bid) / 2 : null;
-  const done = hist.filter(c => c.t + 60 <= now() / 1000); x.candlesOk = done.length >= 66 && now() / 1000 - done.at(-1).t < 200;
+  const done = candles.filter(c => c.t + 60 <= now() / 1000); x.candlesOk = done.length >= 66 && now() / 1000 - done.at(-1).t < 200;
   if (!md || !strike || !x.candlesOk || left <= 0) return x;
-  let fwd = md; if (left < 60 && !hr) { const s = med.filter(a => a.t >= (m.end - 60) * 1000), w = (60 - left) / 60; if (s.length < (60 - left) * .6) { x.gap = true; return x; } fwd = w * s.reduce((a, b) => a + b.p, 0) / s.length + (1 - w) * md; }
+  let fwd = md; if (left < 60) { const s = med.filter(a => a.t >= (m.end - 60) * 1000), w = (60 - left) / 60; if (s.length < (60 - left) * .6) { x.gap = true; return x; } fwd = w * s.reduce((a, b) => a + b.p, 0) / s.length + (1 - w) * md; }
   const r = C.rawModel(done, md, strike, left, m.tf, official, fwd); if (!r) return x;
   x.r = r; x.p = C.predict(r, x.mkt, m.tf, W); x.done = done; x.lo = r.fwd * Math.exp(-r.sd); x.hi = r.fwd * Math.exp(r.sd); return x;
 }
@@ -142,7 +134,7 @@ let sound = false, ac; function beep(t) { if (!sound) return; const o = ac.creat
 
 /* ---------- cards: built once, then patched ---------- */
 const cards = {}, seen = new WeakMap(), io = window.IntersectionObserver ? new IntersectionObserver(es => es.forEach(e => seen.set(e.target, e.isIntersecting)), { rootMargin: '600px' }) : null;
-for (const tf of TFS) { const el = $('#c' + tf); el.innerHTML = `<div class="head"><h2>${NAME[tf]}</h2><span class="clock">–:––</span></div>
+for (const tf of TFS) { const el = $('#c' + tf); el.classList.add('wait'); el.innerHTML = `<div class="head"><h2>${NAME[tf]}</h2><span class="clock">–:––</span></div>
 <div class="call" aria-live="off"><b class="dir">–</b><span class="chance"></span></div><div class="gauge" aria-hidden="true"><i></i><u></u></div><p class="versus">Loading…</p>
 <canvas role="img" aria-label="BTC price, the price to beat, and where the model expects it to finish"></canvas><dl class="px"><div><dt>To beat</dt><dd class="beat">–</dd></div><div><dt>Now</dt><dd class="now">–</dd></div><div><dt>Expected</dt><dd class="proj">–</dd></div></dl>
 <div class="bet"><b class="verdict">No bet</b><p class="why">Loading market…</p></div><details><summary>Numbers</summary><div class="edges"></div><div class="nums"></div><a class="b" target="_blank" rel="noopener">Open this market</a></details>`;
@@ -154,7 +146,7 @@ function render(m, x) {
   const c = cards[m.tf], l = Math.max(0, Math.floor(x.left)), p = x.p?.call, t = L.trades.find(t => t.slug === m.slug && C.isOpen(t)), D = (el, s) => { if (el.textContent !== s) el.textContent = s; };
   const up = p >= .5, close = p != null && Math.abs(p - .5) < .03, time = `${Math.floor(l / 60)}:${String(l % 60).padStart(2, '0')}`;
   D(c.clock, time); D(c.dir, p == null ? '–' : close ? 'Toss-up' : up ? 'Up' : 'Down'); D(c.chance, p == null ? '' : pct(Math.max(p, 1 - p), 0)); c.call.dataset.d = p == null || close ? '' : up ? 'up' : 'dn';
-  const g = (p ?? .5) * 100 + '%', u = x.mkt == null ? '' : x.mkt * 100 + '%'; if (c.g.style.width !== g) c.g.style.width = g; if (c.u.style.left !== u) { c.u.style.left = u; c.u.hidden = !u; }
+  c.el.classList.toggle('wait', p == null); const g = (p ?? .5) * 100 + '%', u = x.mkt == null ? '' : x.mkt * 100 + '%'; if (c.g.style.width !== g) c.g.style.width = g; if (c.u.style.left !== u) { c.u.style.left = u; c.u.hidden = !u; }
   D(c.versus, p == null ? (x.d?.no || 'Loading…') : x.mkt == null ? 'Waiting for the market price' : `Market says ${x.mkt >= .5 ? 'Up' : 'Down'} ${pct(Math.max(x.mkt, 1 - x.mkt), 0)}`);
   D(c.tab.lastElementChild, p == null ? '–' : close ? 'Toss-up' : `${up ? 'Up' : 'Down'} ${pct(Math.max(p, 1 - p), 0)}`); c.tab.dataset.d = c.call.dataset.d;
   D(c.beat, x.strike ? usd(x.strike, 0) + (x.official ? '' : ' est.') : '–'); D(c.now, usd(x.md, 0)); D(c.proj, x.r ? usd(x.r.fwd, 0) : '–'); const href = 'https://polymarket.com/event/' + C.polySlug(m.slug); if (c.a.href !== href) c.a.href = href;
@@ -169,7 +161,7 @@ function render(m, x) {
 function draw(cv, m, x) {
   if (io && seen.get(cv) === false) return; const dpr = Math.min(devicePixelRatio || 1, 2), w = cv.clientWidth, h = 120; if (!w) return;
   if (cv.width !== Math.round(w * dpr)) { cv.width = Math.round(w * dpr); cv.height = h * dpr; } const g = cv.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, w, h); g.font = '12px system-ui,sans-serif';
-  const from = now() / 1000 - ({ 300: 900, 900: 2700, 3600: 5400 })[m.tf], P = (m.tf === 3600 ? BIN.c : candles).filter(c => c.t + 60 >= from).map(c => [c.t + 60, c.c]).filter(q => q[0] <= now() / 1000); if (x.md) P.push([now() / 1000, x.md]);
+  const from = now() / 1000 - ({ 300: 900, 900: 2700, 3600: 5400 })[m.tf], P = candles.filter(c => c.t + 60 >= from).map(c => [c.t + 60, c.c]).filter(q => q[0] <= now() / 1000); if (x.md) P.push([now() / 1000, x.md]);
   if (P.length < 2) { g.fillStyle = '#9fb0c3'; g.fillText(candlesAt ? 'Waiting for prices…' : 'Loading chart…', 12, 62); return; }
   const ys = P.map(q => q[1]).concat([x.strike, x.lo, x.hi].filter(Boolean)); let lo = Math.min(...ys), hi = Math.max(...ys); const pad = (hi - lo) * .12 || 10; lo -= pad; hi += pad;
   const X = t => 6 + (t - P[0][0]) / (m.end - P[0][0]) * (w - 14), Y = v => 6 + (hi - v) / (hi - lo) * (h - 12), nowX = X(now() / 1000);
@@ -229,7 +221,7 @@ function renderFeeds() {
   size();
   const chip = (n, c, t) => `<span class="chip ${c}">${n} ${t}</span>`, f = Object.entries(F).map(([n, f]) => !f.p ? chip(n, '', 'connecting') : now() - f.t < 2500 ? chip(n, 'ok', 'live') : chip(n, 'warn', 'quiet'));
   const old = candles.length && now() / 1000 - candles.at(-1).t > 200, bk = Object.values(M).some(m => quote(m, 'Up')), er = Object.values(M).some(m => m.err);
-  f.push(chip('Binance', !BIN.t ? '' : now() - BIN.t < 8000 ? 'ok' : 'warn', !BIN.t ? 'connecting' : now() - BIN.t < 8000 ? 'live' : 'quiet'), chip('History', !candles.length ? '' : old ? 'err' : 'ok', !candles.length ? 'loading' : old ? 'stale' : 'live'), chip('Polymarket', er ? 'err' : bk ? 'ok' : '', er ? 'error' : bk ? 'live' : 'loading')); if (files.weights === 'failed' || files.report === 'failed') f.push(chip('Learning', 'err', 'failed')); setHtml($('#feeds'), f.join(''));
+  f.push(chip('History', !candles.length ? '' : old ? 'err' : 'ok', !candles.length ? 'loading' : old ? 'stale' : 'live'), chip('Polymarket', er ? 'err' : bk ? 'ok' : '', er ? 'error' : bk ? 'live' : 'loading')); if (files.weights === 'failed' || files.report === 'failed') f.push(chip('Learning', 'err', 'failed')); setHtml($('#feeds'), f.join(''));
   const a = $('#alert'), msg = !storageOk ? 'This browser is not saving data (private mode or full storage). Bets are off.' : skew ? `Your device clock is off by ${Math.round(Math.abs(skew) / 1000)}s. Corrected here; fix it in settings.` : performance.now() > 20000 && !fresh().length ? 'No live prices. A network, VPN or ad blocker may be blocking the exchanges.' : ''; a.hidden = !msg; if (a.textContent !== msg) a.textContent = msg;
 }
 
@@ -259,8 +251,8 @@ async function loop() {
     await exits(); if (!document.hidden) { renderFeeds(); renderContest(); }
   } catch (e) { console.error(e); const a = $('#alert'); a.hidden = false; a.textContent = 'Something broke: ' + e.message + '. Refresh the page.'; } finally { running = false; }
 }
-renderPanels(); renderFeeds(); await Promise.all([loadShared(), loadCandles(), loadBinance()]); loop();
-setInterval(loop, 1000); setInterval(pollBooks, 1300); setInterval(loadCandles, 20000); setInterval(loadBinance, 20000); setInterval(pollBinance, 2000); setInterval(settle, 5000); setInterval(loadShared, 6e5);
-document.addEventListener('visibilitychange', () => { if (!document.hidden) { reload(); renderPanels(); loadCandles(); loadBinance(); } });
+renderPanels(); renderFeeds(); await Promise.all([loadShared(), loadCandles()]); loop();
+setInterval(loop, 1000); setInterval(pollBooks, 1300); setInterval(loadCandles, 20000); setInterval(settle, 5000); setInterval(loadShared, 6e5);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { reload(); renderPanels(); loadCandles(); } });
 
 if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));

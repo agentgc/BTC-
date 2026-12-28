@@ -54,7 +54,7 @@ with sync_playwright() as pw:
     mid();m,p,_=page(setup=no,viewport={'width':375,'height':812},device_scale_factor=2,is_mobile=True);run([m],[p],5);check('phone: no sideways scroll',p.evaluate('document.documentElement.scrollWidth')<=375,p.evaluate('document.documentElement.scrollWidth'))
     ms=p.evaluate("performance.getEntriesByType('longtask').length");kb=p.evaluate("performance.getEntriesByType('resource').filter(r=>r.name.startsWith(location.origin)).reduce((a,r)=>a+r.transferSize,0)");print('own files KB',round(kb/1024))
     p.click('#tabs [data-tf="3600"]');run([m],[p],1);h=p.inner_text('#c3600');check('hourly tab opens, watching only',p.is_visible('#c3600') and not p.is_visible('#c300') and 'Watching only' in h,h)
-    check('hourly link is spelled out',p.get_attribute('#c3600 a','href').startswith('https://polymarket.com/event/bitcoin-up-or-down-') and p.get_attribute('#c3600 a','href').endswith('-et'),p.get_attribute('#c3600 a','href'))
+    check('hourly link uses the 1h name','/btc-updown-1h-' in p.get_attribute('#c3600 a','href'),p.get_attribute('#c3600 a','href'))
     if SHOT:p.screenshot(path=SHOT+'/phone.png',full_page=True)
     m,p,_=page(setup=edge,viewport={'width':1100,'height':900});run([m],[p],5)
     if SHOT:p.screenshot(path=SHOT+'/desk.png',full_page=True)

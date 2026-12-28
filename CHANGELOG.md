@@ -1,6 +1,10 @@
+# 4.1.0: hourly market fixed
+- Polymarket renamed the hourly market and moved it from Binance to Chainlink's 60-second average in November 2026. The page and the job now use the same source and maths for all three markets.
+- Empty gauges no longer look like a Down call while prices load.
+
 # 4.0.0: always on, plus the hourly market
 - **24/7 record:** an hourly GitHub job grades one call per window in all three markets, with no page open, using only weights saved before that call was due. Kept in `learn/live.json`.
-- **Hourly market:** Binance one-hour candle, own data, weights and proof. Graded only, no paper bets yet.
+- **Hourly market:** own data, weights and proof. Graded only, no paper bets yet.
 - **The call shown** is now whichever model version has been more accurate on unseen windows. The buy rule is unchanged (`rules.json` 3.1.0).
 - **Cleaner page:** one market at a time on phones, one plain answer on accuracy and one on money. The pre-v3 model is off the page.
 - **Fixed:** the Tests job was failing because of a missing file, and the contest panel could show a bigger stake than the cap allows.

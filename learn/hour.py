@@ -1,42 +1,23 @@
-"""The hourly market. It is a different bet from the 5m/15m ones, so it gets its own data, weights and proof.
-
-Settles on Binance: BTC/USDT one-hour candle, Up if close >= open. There is no 60-second average at the end,
-and the price to beat is the candle's open. Prices come from data-api.binance.vision (public, no key).
+"""The hourly market. Same rules as 5m and 15m since Polymarket moved it from Binance to Chainlink's 60-second average
+in November 2026, but traders behave differently over an hour, so it gets its own data, weights and proof.
 Nothing here can break the 5m/15m job: train.py runs it inside a try.
 """
 import json, os, time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
-from zoneinfo import ZoneInfo
 import train as T
 
-TF, SNAPS, DAYS, ET = 3600, (2700, 1800, 900, 300, 120), 30, ZoneInfo("America/New_York")
+TF, SNAPS, DAYS = 3600, (2700, 1800, 900, 300, 120), 29
 CACHE = T.P("learn", "hour_cache.json")
+slug = lambda start: f"btc-updown-1h-{start}"
 
-def slug(start):
-    """bitcoin-up-or-down-december-28-2026-4am-et; None for the repeated hour when clocks go back"""
-    d = datetime.fromtimestamp(start, ET)
-    if d.fold or d.replace(fold=1).utcoffset() != d.utcoffset(): return None
-    return f"bitcoin-up-or-down-{d.strftime('%B').lower()}-{d.day}-{d.year}-{d.hour % 12 or 12}{'am' if d.hour < 12 else 'pm'}-et"
-
-def fetch_candles(start, end):
-    """Binance 1-minute candles, same shape as the Coinbase ones"""
-    out, t = {}, start
-    while t < end:
-        rows = T.http_json(f"https://data-api.binance.vision/api/v3/klines?symbol=BTCUSDT&interval=1m&limit=1000&startTime={t * 1000}")
-        if not rows: break
-        for r in rows: out[r[0] // 1000] = {"t": r[0] // 1000, "o": float(r[1]), "hi": float(r[2]), "lo": float(r[3]), "c": float(r[4]), "v": float(r[5])}
-        t = rows[-1][0] // 1000 + 60; time.sleep(.1)
-    return {k: v for k, v in out.items() if k < end}
-
-def parse(e, start):
-    """A cleanly settled event -> (condition id, y, fee rate), or None"""
-    k = e["markets"][0]
-    if not k.get("closed"): return None
+def parse(e):
+    """A cleanly settled event -> (condition id, y, which outcome is Up, price to beat, fee rate), or None"""
+    k = e["markets"][0]; K = (e.get("eventMetadata") or {}).get("priceToBeat")
+    if not k.get("closed") or not K: return None
     prices = [float(x) for x in json.loads(k["outcomePrices"])]; outs = json.loads(k["outcomes"])
     if 1.0 not in prices or sorted(outs) != ["Down", "Up"]: return None
     rate = (k.get("feeSchedule") or {}).get("rate")
-    return k["conditionId"], int(outs[prices.index(1.0)] == "Up"), outs.index("Up"), rate if isinstance(rate, (int, float)) else None
+    return k["conditionId"], int(outs[prices.index(1.0)] == "Up"), outs.index("Up"), K, rate if isinstance(rate, (int, float)) else None
 
 def snapshots(trades, start, up=0):
     """trades: (time, outcome index, price) -> last trade at each checkpoint, its age, and the next real trade 2-20s later"""
@@ -50,24 +31,22 @@ def snapshots(trades, start, up=0):
     return mkt, age, nxt
 
 def fetch_window(start):
-    s = slug(start)
-    if not s: return None
-    got = parse(T.http_json("https://gamma-api.polymarket.com/events/slug/" + s), start)
+    got = parse(T.http_json("https://gamma-api.polymarket.com/events/slug/" + slug(start)))
     if not got: return None
-    cond, y, up, rate = got; trades, cur = [], None
-    for _ in range(40):  # these markets trade far more than the short ones
+    cond, y, up, K, rate = got; trades, cur = [], None
+    for _ in range(30):  # an hour of trades
         d = T.http_json(f"https://data-api.polymarket.com/v2/trades?condition={cond}&limit=1000" + (f"&cursor={cur}" if cur else ""))
         rows = d.get("data", []); trades += [(r["timestamp"], r["outcome_index"], r["price"]) for r in rows]
         cur = (d.get("pagination") or {}).get("next_cursor")
         if not rows or min(r["timestamp"] for r in rows) <= start or not cur: break
         time.sleep(.05)
     mkt, age, nxt = snapshots(trades, start, up)
-    return {"tf": TF, "start": start, "y": y, "mkt": mkt, "age": age, "nxt": nxt, **({"rate": rate} if rate is not None else {})}
+    return {"tf": TF, "start": start, "K": K, "y": y, "mkt": mkt, "age": age, "nxt": nxt, **({"rate": rate} if rate is not None else {})}
 
 def update_cache():
     cache = json.load(open(CACHE)) if os.path.exists(CACHE) else {}
     now = int(time.time()); cap = int(os.environ.get("HOUR_FETCH_CAP", "72"))
-    miss = [s for s in range(now // TF * TF - TF, now - DAYS * 86400, -TF) if s + TF < now - 300 and str(s) not in cache and slug(s)]
+    miss = [s for s in range(now // TF * TF - TF, now - DAYS * 86400, -TF) if s + TF < now - 300 and str(s) not in cache]
     def job(s):
         try: return s, fetch_window(s)
         except Exception as ex: print("hour fetch failed", s, slug(s), ex); return s, None
@@ -83,14 +62,12 @@ def update_cache():
 def build(C, cache):
     S = []
     for w in cache.values():
-        op = C.get(w["start"])
-        if not op: continue
         for left in SNAPS:
             m, end = w["mkt"].get(str(left)), w["start"] + TF - left
-            if m is None or w["age"].get(str(left), 0) > 60: continue
+            if m is None or w["age"].get(str(left), 0) > 120: continue
             c = [C.get(end - 60 * i) for i in range(67, 0, -1)]
             if any(x is None for x in c): continue
-            r = T.raw_model(c, c[-1]["c"], op["o"], left, TF)
+            r = T.raw_model(c, c[-1]["c"], w["K"], left, TF)
             if r: S.append({"start": w["start"], "tf": TF, "left": left, "y": w["y"], "mkt": m, "r": r, "nxt": w["nxt"].get(str(left)), "rate": w.get("rate"),
                             "f": T.feats(r, m, TF), "g": T.anchor_feats(r, m, TF)})
     return sorted(S, key=lambda s: (s["start"], -s["left"]))

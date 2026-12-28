@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; connect-src 'self' https://gamma-api.polymarket.com https://clob.polymarket.com https://api.exchange.coinbase.com https://data-api.binance.vision wss://ws-subscriptions-clob.polymarket.com wss://ws-feed.exchange.coinbase.com wss://ws.kraken.com wss://ws.bitstamp.net wss://data-stream.binance.vision">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; connect-src 'self' https://gamma-api.polymarket.com https://clob.polymarket.com https://api.exchange.coinbase.com wss://ws-subscriptions-clob.polymarket.com wss://ws-feed.exchange.coinbase.com wss://ws.kraken.com wss://ws.bitstamp.net">
 <meta name="description" content="Bitcoin Up or Down calls for the 5-minute, 15-minute and hourly markets, graded around the clock against the market's own price. Paper only. No proven edge.">
 <meta name="theme-color" content="#0d1b2a"><meta name="color-scheme" content="dark">
 <link rel="canonical" href="https://agentgc.github.io/BTC-/"><link rel="icon" href="wolf.svg" type="image/svg+xml">
@@ -8,7 +8,7 @@
 <meta property="og:title" content="Wolf's BTC Predictor: 5 minute, 15 minute, 1 hour">
 <meta property="og:description" content="Up or Down calls, graded around the clock against the market's own price. Paper only. No proven edge.">
 <meta property="og:url" content="https://agentgc.github.io/BTC-/"><meta name="twitter:card" content="summary">
-<title>Wolf's BTC Predictor</title><link rel="stylesheet" href="style.css?v=4.0.0"></head><body>
+<title>Wolf's BTC Predictor</title><link rel="stylesheet" href="style.css?v=4.1.0"></head><body>
 <header><img src="wolf.svg" alt="" width="44" height="44"><div><h1>BTC Predictor</h1><p id="status">Loading the record…</p></div></header>
 <div id="alert" class="alert" role="status" hidden></div>
 <div id="tabs" role="tablist" aria-label="Market"><button role="tab" data-tf="300" aria-controls="c300" aria-selected="true"><span>5 min</span><b>–</b></button><button role="tab" data-tf="900" aria-controls="c900" aria-selected="false"><span>15 min</span><b>–</b></button><button role="tab" data-tf="3600" aria-controls="c3600" aria-selected="false"><span>1 hour</span><b>–</b></button></div>
@@ -22,9 +22,9 @@
 <li><b>Up or Down</b> is the model's best estimate of where Bitcoin finishes against the price to beat. It is a chance, not a promise.</li>
 <li><b>Paper buy</b> is separate. It only appears when the estimate beats the price after fees by 7 points. Nothing here places a real order.</li>
 <li><b>The gold mark</b> on each bar is what the market thinks. Matching it is hard. Beating it after fees has not been shown.</li>
-<li><b>The hourly market is different.</b> It settles on Binance's one-hour candle, so it uses Binance prices and keeps its own record.</li></ul>
+<li><b>The hourly market is new here.</b> It settles the same way as the short ones, but it learns from its own data and keeps its own record.</li></ul>
 <div id="feeds" class="chips"></div></section>
-<footer><p>Version 4.0.0. For information only, not financial advice. 21+ where legal. Gambling problem? Call 1-800-GAMBLER.</p></footer>
-<script type="module" src="js/app.js?v=4.0.0"></script>
+<footer><p>Version 4.1.0. For information only, not financial advice. 21+ where legal. Gambling problem? Call 1-800-GAMBLER.</p></footer>
+<script type="module" src="js/app.js?v=4.1.0"></script>
 <noscript><div class="alert">This page needs JavaScript to load live prices.</div></noscript>
 </body></html>

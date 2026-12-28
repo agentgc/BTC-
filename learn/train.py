@@ -45,9 +45,8 @@ def sigma(c):
         s += k * math.log(c[i]["c"] / c[i - 1]["c"]) ** 2 / 60; w += k
     return math.sqrt(s / w) if w and s > 0 else None
 
-def settle_sd(sg, left, tf=300):
-    """sd of the 60s average that settles the 5m/15m markets, seen from `left` seconds out. The hourly one settles on a single last price."""
-    if tf == 3600: return sg * math.sqrt(left)
+def settle_sd(sg, left):
+    """sd of the 60s average that settles the market, seen from `left` seconds out"""
     return sg * math.sqrt(left - 40) if left > 60 else (left / 60) * sg * math.sqrt(left / 3)
 
 def chart_adj(c, price, sg, elapsed, rsi_n=14):
@@ -70,7 +69,7 @@ def chart_adj(c, price, sg, elapsed, rsi_n=14):
 def raw_model(c, price, K, left, tf, official=True, fwd=None):
     sg = sigma(c)
     if not sg: return None
-    sd = settle_sd(sg, left, tf); el = clamp(1 - left / tf, 0, 1); fwd = fwd or price
+    sd = settle_sd(sg, left); el = clamp(1 - left / tf, 0, 1); fwd = fwd or price
     z = math.log(fwd / K) / max(sd, 1e-9)
     mom = clamp(math.log(price / c[-2]["c"]) / (sg * math.sqrt(60)) / 2, -1, 1) * .01
     cadj = chart_adj(c, price, sg, el)
@@ -380,12 +379,12 @@ def main():
            "from": min(st), "to": max(st), "market": market_section(cache), "model": None}
     dump = lambda name, d: json.dump(d, open(os.path.join(os.environ.get("OUT_DIR", ROOT), name), "w"), indent=1)
     if market_only: dump("report.json", rep); print("market-only report written"); return
-    S = build(fetch_candles(min(st) - 7200, max(st) + 900), cache); H, hrep, hw = [], {"windows": 0, "why": "collecting"}, None
+    C = fetch_candles(min(st) - 7200, max(st) + 900); S = build(C, cache); H, hrep, hw = [], {"windows": 0, "why": "collecting"}, None
     if not SYNTH:  # the always-on record is written before anything retrains, with the weights published last time
         import hour, livelog
         try: old = json.load(open(P("weights.json")))
         except (OSError, ValueError): old = None
-        try: hc = hour.update_cache(); H = hour.build(hour.fetch_candles(min(w["start"] for w in hc.values()) - 7200, int(time.time())), hc) if hc else []
+        try: H = hour.build(C, hour.update_cache())
         except Exception as ex: print("hourly market skipped this run:", repr(ex)); hrep["why"] = "its data did not load this run"
         log = livelog.load(); print("live record +", livelog.record(log, old, S + H)); livelog.save(log); rep["live"] = livelog.summary(log, int(time.time()))
         if H: hrep, hw = hour.learn(H)

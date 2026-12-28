@@ -19,7 +19,7 @@ export function sigma(c) {
   }
   return w && s > 0 ? Math.sqrt(s / w) : null;
 }
-export const settleSd = (sg, left, tf = 300) => tf === 3600 ? sg * Math.sqrt(left) : left > 60 ? sg * Math.sqrt(left - 40) : (left / 60) * sg * Math.sqrt(left / 3);
+export const settleSd = (sg, left) => left > 60 ? sg * Math.sqrt(left - 40) : (left / 60) * sg * Math.sqrt(left / 3);
 export function chartAdj(c, price, sg, el) {
   const n = c.length - 1; if (n < 65) return 0;
   const sm = sg * Math.sqrt(60), t15 = Math.log(price / c[n - 15].c) / (sm * Math.sqrt(15)), m5 = Math.log(price / c[n - 5].c) / (sm * Math.sqrt(5));
@@ -34,7 +34,7 @@ export function chartAdj(c, price, sg, el) {
 // c = completed 1-minute candles, oldest first. fwd = expected settlement price (differs from price only in the last 60s).
 export function rawModel(c, price, K, left, tf, official = true, fwd = null) {
   const sg = sigma(c); if (!sg || c.length < 66 || left <= 0) return null;
-  const sd = settleSd(sg, left, tf), el = clamp(1 - left / tf, 0, 1); fwd = fwd || price;
+  const sd = settleSd(sg, left), el = clamp(1 - left / tf, 0, 1); fwd = fwd || price;
   const z = Math.log(fwd / K) / Math.max(sd, 1e-9);
   const mom = clamp(Math.log(price / c[c.length - 2].c) / (sg * Math.sqrt(60)) / 2, -1, 1) * .01, cadj = chartAdj(c, price, sg, el);
   const raw = clamp(.5 + (clamp(Phi(z) + mom, 0, 1) - .5) * (official ? .85 : .75) + cadj, .02, .98);
@@ -56,12 +56,8 @@ export function predict(r, mkt, tf, all) {
   const W = weightsFor(all, tf), have = validWeights(W) && mkt != null, learned = have ? pLive(W.w, r, mkt, tf) : null, anchor = have ? pAnchor(W.anchor, r, mkt, tf) : null, live = have && W.useLearned ? learned : r.raw;
   return { raw: r.raw, learned, anchor, favorite: mkt, live, call: have ? (W.call === 'anchor' ? anchor : live) : tf === 3600 && mkt != null ? mkt : r.raw };
 }
-// Ledger names look like btc-updown-60m-<start>. Polymarket's own address for the hourly market is spelled out in New York time.
-export function polySlug(slug) {
-  const [, , tf, s] = slug.split('-'); if (tf !== '60m') return slug;
-  const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', month: 'long', day: 'numeric', year: 'numeric', hour: 'numeric', hour12: true }).formatToParts(new Date(+s * 1000)).map(x => [x.type, x.value]));
-  return `bitcoin-up-or-down-${p.month}-${p.day}-${p.year}-${p.hour}${p.dayPeriod}-et`.toLowerCase();
-}
+// Ledger names count minutes (btc-updown-60m-<start>). Polymarket calls that market 1h.
+export const polySlug = slug => slug.replace('-60m-', '-1h-');
 
 /* ---------- mechanical locks on the buy rule ---------- */
 // The live rule in rules.json must equal this one, or be a shadow test that passed. Otherwise the page places no bets.

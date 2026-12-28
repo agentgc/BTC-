@@ -5,7 +5,7 @@ Static GitHub Pages site plus an hourly GitHub Actions job. Covers the 5-minute,
 - `js/core.js`: model, buy rule, guardrails, statistics
 - `rules.json`: the only place buy rules and rule tests live. Bump `version` whenever a rule changes so old and new results never mix.
 - `learn/train.py`: hourly retrain and backtest for 5m and 15m
-- `learn/hour.py`: the hourly market. Binance prices, its own weights and its own proof
+- `learn/hour.py`: the hourly market. Its own data, its own weights and its own proof
 - `learn/livelog.py` and `learn/live.json`: the 24/7 record. Grades every settled window with weights saved before that call was due
 - `original.json`: the pre-v3 weights, kept only as a yardstick inside the trainer
 

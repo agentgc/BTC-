@@ -14,16 +14,21 @@ used = {(x[0], x[1]): x[3] for x in log["rows"]}; assert used[(300, T0 + 3300)] 
 assert L.record({"since": None, "rows": [], "days": {}, "models": []}, W(T0, .1, False), [S(3600, T0 + 3600)]) == 0     # no hourly weights yet: no hourly grade
 s = L.summary(log, T0 + 7200); assert s["all"]["n"] == 5 == sum(d["n"] for d in s["days"]) and s["all"]["acc"] == 1, s
 T.p_live = real
-# hourly market: names, settlement spread, trades
-assert H.slug(1793696400) == "bitcoin-up-or-down-november-3-2026-4am-et", H.slug(1793696400)
-assert H.slug(1793509200) is None and H.slug(1793512800) is None and H.slug(1793516400)                                  # Nov 1 2026: 1am happens twice, 2am is fine
-assert abs(T.settle_sd(1e-5, 900, 3600) - 3e-4) < 1e-12
+# hourly market: address, trades, settlement
+assert H.slug(1798387200) == "btc-updown-1h-1798387200"
 m, a, n = H.snapshots([(100, 0, .6), (H.TF - 910, 1, .3), (H.TF - 895, 0, .72), (H.TF - 1, 0, .99)], 0)
 assert m["900"] == .7 and a["900"] == 10 and n["900"] == .72 and m["2700"] == .6
-E = {"markets": [{"closed": True, "outcomePrices": '["0","1"]', "outcomes": '["Up","Down"]', "conditionId": "c", "feeSchedule": {"rate": .05}}]}
-assert H.parse(E, 0) == ("c", 0, 0, .05); E["markets"][0]["closed"] = False; assert H.parse(E, 0) is None
-# the page must build the same Polymarket address as the job
-ts = list(range(1793500000 // 3600 * 3600, 1793500000 + 86400 * 400, 86400 * 9 + 3600)); names = [H.slug(t) for t in ts]
-js = "import {polySlug} from './js/core.js';console.log(JSON.stringify(" + json.dumps(ts) + ".map(t=>polySlug('btc-updown-60m-'+t))))"
-assert all(a in (None, b) for a, b in zip(names, json.loads(subprocess.check_output(["node", "--input-type=module", "-e", js]))))
+E = {"eventMetadata": {"priceToBeat": 5.0}, "markets": [{"closed": True, "outcomePrices": '["0","1"]', "outcomes": '["Up","Down"]', "conditionId": "c", "feeSchedule": {"rate": .05}}]}
+assert H.parse(E) == ("c", 0, 0, 5.0, .05); E["markets"][0]["closed"] = False; assert H.parse(E) is None
+js = "import {polySlug} from './js/core.js';console.log(polySlug('btc-updown-60m-7'),polySlug('btc-updown-5m-7'))"  # same address on the page
+assert subprocess.check_output(["node", "--input-type=module", "-e", js], text=True).split() == [H.slug(7), "btc-updown-5m-7"]
+# the whole hourly path on made-up hours: candles + trades in, graded weights out
+import random, math; rnd = random.Random(1); s0 = 1798000000 // 3600 * 3600; px = 50000.; C = {}
+for t in range(s0 - 7200, s0 + 200 * 3600, 60): o = px; px *= math.exp(rnd.gauss(0, 2.5e-4)); C[t] = {"t": t, "o": o, "c": px, "hi": max(o, px), "lo": min(o, px), "v": 1.}
+cache = {}
+for i in range(199):
+    s = s0 + i * 3600; K = C[s]["o"]; mk = {}
+    for left in H.SNAPS: mk[str(left)] = min(.98, max(.02, T.Phi(math.log(C[s + 3540 - left]["c"] / K) / T.settle_sd(2.5e-4 / 60 ** .5, left))))
+    cache[str(s)] = {"tf": 3600, "start": s, "K": K, "y": int(C[s + 3540]["c"] >= K), "mkt": mk, "age": {}, "nxt": {}, "rate": .05}
+S = H.build(C, cache); assert len(S) > 900; rep, w = H.learn(S); assert rep["score"]["windows"] > 100 and len(w["w"]) == 10 and w["call"] in ("live", "anchor") and rep["beatsMarket"] is False, rep
 print("OK: record is honest, hourly market maths agrees")
