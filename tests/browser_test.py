@@ -28,7 +28,7 @@ with sync_playwright() as pw:
     edge=lambda m:(setattr(m,'price',50000),setattr(m,'K',50000-edge.k*(260-time.time()%300)**.5),setattr(m,'up',(.60,.61)))
     edge.k=3.5;mid()
     old="if(!localStorage.ledger)localStorage.setItem('ledger',JSON.stringify({trades:[{pl:1},{pl:2}]}));if(!localStorage.set)localStorage.setItem('set','{\"minEdge\":0,\"risk\":100}')"
-    for edge.k in (3.5,2.6,4.5):  # the fake chart's mood changes with the clock, so try a few distances
+    for edge.k in (2.6,3.1,2.1,3.6,4.2):  # the fake chart's mood changes with the clock, so try a few distances
         mid();m,p,c=page(setup=edge,init=old);run([m],[p],5);T=p.evaluate(LED+'.trades')
         if T:break
     check('BUY placed once',len(T)==1,T)

@@ -45,7 +45,7 @@ def fetch_window(start):
 
 def update_cache():
     cache = json.load(open(CACHE)) if os.path.exists(CACHE) else {}
-    now = int(time.time()); cap = int(os.environ.get("HOUR_FETCH_CAP", "72"))
+    now = int(time.time()); cap = int(os.environ.get("HOUR_FETCH_CAP", "240"))
     miss = [s for s in range(now // TF * TF - TF, now - DAYS * 86400, -TF) if s + TF < now - 300 and str(s) not in cache]
     def job(s):
         try: return s, fetch_window(s)
