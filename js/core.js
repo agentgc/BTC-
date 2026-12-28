@@ -102,7 +102,7 @@ export function decide(i, rule) { // i: {pUp, official, quotes, rate, left, tf, 
   if (!all.length) return no('book', 'Order book missing or stale.');
   const s = all.find(a => a.ask >= rule.lo && a.ask <= rule.hi);
   const c = x => +(x * 100).toFixed(1) + '¢', pts = x => (x * 100).toFixed(1);
-  if (!s) return no('band', `Prices are outside ${c(rule.lo)}–${c(rule.hi)}.`);
+  if (!s) return no('band', `Contract prices are outside ${c(rule.lo)}–${c(rule.hi)} (cents per share, not the BTC price).`);
   if (s.thin) return no('book', 'Not enough shares for sale at this size.');
   if (s.ask - s.bid > rule.maxSpread) return no('spread', `Spread is ${c(s.ask - s.bid)}. Max 3¢.`);
   if (s.edge > .18) return no('implausible', `Edge ${pts(s.edge)} points looks too good to be true, so it is treated as an error.`);

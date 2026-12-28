@@ -1,4 +1,4 @@
-import * as C from './core.js?v=4.1.0';
+import * as C from './core.js?v=4.1.1';
 const $ = (s, r = document) => r.querySelector(s), K = 'ledger3';
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 const usd = (x, d = 2) => x == null ? '–' : (x < 0 ? '-$' : '$') + Math.abs(x).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
@@ -219,7 +219,7 @@ function renderLedger() { const b = C.balances(L, 'practice', S.bank), T = [...L
 const size = () => document.querySelectorAll('[data-h],[data-b]').forEach(e => { if (e.dataset.h) e.style.height = e.dataset.h; if (e.dataset.b) e.style.bottom = e.dataset.b; });
 function renderFeeds() {
   size();
-  const chip = (n, c, t) => `<span class="chip ${c}">${n} ${t}</span>`, f = Object.entries(F).map(([n, f]) => !f.p ? chip(n, '', 'connecting') : now() - f.t < 2500 ? chip(n, 'ok', 'live') : chip(n, 'warn', 'quiet'));
+  const chip = (n, c, t) => `<span class="chip ${c}">${n} ${t}</span>`, f = Object.entries(F).map(([n, f]) => !f.p ? chip(n, '', 'connecting') : now() - f.t < 2500 ? chip(n, 'ok', 'live ' + usd(f.p, 0)) : chip(n, 'warn', 'quiet ' + usd(f.p, 0)));
   const old = candles.length && now() / 1000 - candles.at(-1).t > 200, bk = Object.values(M).some(m => quote(m, 'Up')), er = Object.values(M).some(m => m.err);
   f.push(chip('History', !candles.length ? '' : old ? 'err' : 'ok', !candles.length ? 'loading' : old ? 'stale' : 'live'), chip('Polymarket', er ? 'err' : bk ? 'ok' : '', er ? 'error' : bk ? 'live' : 'loading')); if (files.weights === 'failed' || files.report === 'failed') f.push(chip('Learning', 'err', 'failed')); setHtml($('#feeds'), f.join(''));
   const a = $('#alert'), msg = !storageOk ? 'This browser is not saving data (private mode or full storage). Bets are off.' : skew ? `Your device clock is off by ${Math.round(Math.abs(skew) / 1000)}s. Corrected here; fix it in settings.` : performance.now() > 20000 && !fresh().length ? 'No live prices. A network, VPN or ad blocker may be blocking the exchanges.' : ''; a.hidden = !msg; if (a.textContent !== msg) a.textContent = msg;
