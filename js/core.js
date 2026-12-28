@@ -100,6 +100,7 @@ export function decide(i, rule) { // i: {pUp, official, quotes, rate, left, tf, 
   if (!s) return no('band', `Prices are outside ${c(rule.lo)}–${c(rule.hi)}.`);
   if (s.thin) return no('book', 'Not enough shares for sale at this size.');
   if (s.ask - s.bid > rule.maxSpread) return no('spread', `Spread is ${c(s.ask - s.bid)}. Max 3¢.`);
+  if (s.edge > .18) return no('implausible', `Edge ${pts(s.edge)} pts is implausibly large — stale book or model error. Frozen: no buy.`);
   const need = rule.minEdge + (i.official || rule.minEdge < 0 ? 0 : rule.estExtra);
   if (s.edge < need - 1e-9) return no('edge', `Best edge ${pts(s.edge)} pts on ${s.side}. Need ${pts(need)}.`);
   let max = s.ask; for (let a = s.ask; a < .99; a += .01) if (s.p - a - rule.slip - fee(a + rule.slip, i.rate) >= need) max = a;
@@ -139,11 +140,13 @@ export function newContest({ start, floor, target = 0, stake = 0, maxStake, hour
   return Object.freeze({ id: 'c' + now, start: n[0], floor: n[1], target: n[2], stake: n[3], maxStake: n[4], throttle: !!throttle, at: now, endAt: now + n[5] * 36e5, shots: [], endedAt: null });
 }
 export const throttleMult = (R, dd) => R.throttle.filter(t => dd >= t.drawdown - 1e-9).reduce((m, t) => Math.min(m, t.mult), 1);
+export const settledCount = (L) => L.trades.filter(t => t.pl != null).length;
+export const stakeCap = (L) => settledCount(L) < 100 ? 5 : 10; // unproven until 100 settled paper trades; never over $10
 export function stakeFor(L, S, R, e, now) {
-  const c = contestOf(L), k = Math.max(0, (e.p - e.cost) / (1 - e.cost)) / 4; // quarter Kelly
-  if (!c) return Math.floor(Math.min(S.bank * k, S.bank * S.risk / 100, S.maxStake));
-  const st = contestState(L, c, now); let s = c.stake || st.bal * k;
-  s = Math.min(s, c.maxStake); if (c.throttle) s *= throttleMult(R, st.drawdown);
+  const c = contestOf(L), k = Math.max(0, (e.p - e.cost) / (1 - e.cost)) / 4; // quarter Kelly is a hard cap in every mode
+  if (!c) return Math.floor(Math.min(S.bank * k, S.bank * S.risk / 100, S.maxStake, stakeCap(L)));
+  const st = contestState(L, c, now); let s = Math.min(c.stake || st.bal * k, st.bal * k, st.bal * .10);
+  s = Math.min(s, c.maxStake, stakeCap(L)); if (c.throttle) s *= throttleMult(R, st.drawdown);
   return Math.floor(Math.min(s, st.room));
 }
 const ctDay = t => new Date(t).toLocaleDateString('en-US', { timeZone: 'America/Chicago' });
@@ -155,6 +158,7 @@ export function placeBet(L, bet, { S, now }) {
   if (bet.model !== 'live') return no('Shadow models cannot place bets.');
   const o = openBet(L); if (o) return no(`Bet open: ${o.side} in the ${o.tf / 60}m window.`);
   if (!(bet.stake >= 1) || !(bet.cost > 0 && bet.cost < 1)) return no('Stake is under $1 after limits.');
+  if (bet.stake > stakeCap(L) + 1e-9) return no(`Stake over the $${stakeCap(L)} cap (${settledCount(L)} settled paper trades).`);
   const id = `${bet.kind}:${bet.slug}:${acctOf(L)}` + (bet.shot ? ':' + bet.shot : '');
   if (L.trades.some(t => t.id === id)) return no('Already bet this window.');
   const c = contestOf(L);
@@ -173,7 +177,7 @@ export function placeBet(L, bet, { S, now }) {
 export function armShot(L, { slug, side, stake, end }, now) {
   const c = contestOf(L); if (!c) return { no: 'Start a contest first.' };
   if (contestState(L, c, now).status !== 'live') return { no: 'Contest is over.' };
-  if (!['Up', 'Down'].includes(side) || !(stake >= 1)) return { no: 'Pick a side and a stake of $1 or more.' };
+  if (!['Up', 'Down'].includes(side) || !(stake >= 1) || stake > stakeCap(L)) return { no: `Pick a side and a stake of $1 to $${stakeCap(L)}.` };
   if (c.shots.some(s => !s.firedAt && !s.cancelled && s.end * 1000 > now)) return { no: 'One is already armed.' };
   if (c.shots.some(s => s.slug === slug && s.firedAt)) return { no: 'Already fired in that window.' };
   const s = { id: 's' + now, slug, side, stake: +stake, end, firedAt: null, cancelled: false };

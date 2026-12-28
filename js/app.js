@@ -239,3 +239,5 @@ async function loop() {
 renderPanels(); renderFeeds(); await Promise.all([loadShared(), loadCandles()]); loop();
 setInterval(loop, 1000); setInterval(pollBooks, 1300); setInterval(loadCandles, 20000); setInterval(settle, 5000); setInterval(loadShared, 6e5);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) { reload(); renderPanels(); loadCandles(); } });
+
+if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
