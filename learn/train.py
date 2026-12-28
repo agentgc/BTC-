@@ -45,8 +45,9 @@ def sigma(c):
         s += k * math.log(c[i]["c"] / c[i - 1]["c"]) ** 2 / 60; w += k
     return math.sqrt(s / w) if w and s > 0 else None
 
-def settle_sd(sg, left):
-    """sd of the 60s average that settles the market, seen from `left` seconds out"""
+def settle_sd(sg, left, tf=300):
+    """sd of the 60s average that settles the 5m/15m markets, seen from `left` seconds out. The hourly one settles on a single last price."""
+    if tf == 3600: return sg * math.sqrt(left)
     return sg * math.sqrt(left - 40) if left > 60 else (left / 60) * sg * math.sqrt(left / 3)
 
 def chart_adj(c, price, sg, elapsed, rsi_n=14):
@@ -69,7 +70,7 @@ def chart_adj(c, price, sg, elapsed, rsi_n=14):
 def raw_model(c, price, K, left, tf, official=True, fwd=None):
     sg = sigma(c)
     if not sg: return None
-    sd = settle_sd(sg, left); el = clamp(1 - left / tf, 0, 1); fwd = fwd or price
+    sd = settle_sd(sg, left, tf); el = clamp(1 - left / tf, 0, 1); fwd = fwd or price
     z = math.log(fwd / K) / max(sd, 1e-9)
     mom = clamp(math.log(price / c[-2]["c"]) / (sg * math.sqrt(60)) / 2, -1, 1) * .01
     cadj = chart_adj(c, price, sg, el)
@@ -78,12 +79,12 @@ def raw_model(c, price, K, left, tf, official=True, fwd=None):
 
 def feats(r, mkt, tf):
     lr = logit(r["raw"])
-    return [1, lr, (mkt - r["raw"]) * 4, r["cadj"] * 20, r["mom"] * 20, .5 if tf == 900 else -.5,
+    return [1, lr, (mkt - r["raw"]) * 4, r["cadj"] * 20, r["mom"] * 20, 0 if tf == 3600 else .5 if tf == 900 else -.5,
             r["el"] - .5, clamp(math.log(r["sg"] / 2e-5), -1.5, 1.5), r["z"] / 3, lr * (r["el"] - .5)]
 
 def anchor_feats(r, mkt, tf):
     lm = logit(mkt, .002); g = logit(r["raw"]) - lm
-    return [g, g * (r["el"] - .5), g * (.5 if tf == 900 else -.5), lm]
+    return [g, g * (r["el"] - .5), g * (0 if tf == 3600 else .5 if tf == 900 else -.5), lm]
 
 def p_live(w, r, mkt, tf): return clamp(sigmoid(dot(w, feats(r, mkt, tf))), .02, .98)
 def p_anchor(w, r, mkt, tf): return clamp(sigmoid(logit(mkt, .002) + dot(w, anchor_feats(r, mkt, tf))), .002, .998)
@@ -379,7 +380,17 @@ def main():
            "from": min(st), "to": max(st), "market": market_section(cache), "model": None}
     dump = lambda name, d: json.dump(d, open(os.path.join(os.environ.get("OUT_DIR", ROOT), name), "w"), indent=1)
     if market_only: dump("report.json", rep); print("market-only report written"); return
-    S = build(fetch_candles(min(st) - 7200, max(st) + 900), cache)
+    S = build(fetch_candles(min(st) - 7200, max(st) + 900), cache); H, hrep, hw = [], {"windows": 0, "why": "collecting"}, None
+    if not SYNTH:  # the always-on record is written before anything retrains, with the weights published last time
+        import hour, livelog
+        try: old = json.load(open(P("weights.json")))
+        except (OSError, ValueError): old = None
+        try: hc = hour.update_cache(); H = hour.build(hour.fetch_candles(min(w["start"] for w in hc.values()) - 7200, int(time.time())), hc) if hc else []
+        except Exception as ex: print("hourly market skipped this run:", repr(ex)); hrep["why"] = "its data did not load this run"
+        log = livelog.load(); print("live record +", livelog.record(log, old, S + H)); livelog.save(log); rep["live"] = livelog.summary(log, int(time.time()))
+        if H: hrep, hw = hour.learn(H)
+        elif old and old.get("hour"): hw = old["hour"]  # keep the last good hourly weights
+    rep["hour"] = hrep
     print(len(S), "samples,", nwin(S), "windows")
     if nwin(S) < 1000: raise SystemExit("too few usable windows; keeping the old files")
     T = walk_forward(S); sc = score(T); vs = run_variants(T)
@@ -391,10 +402,13 @@ def main():
     rep["model"] = {"score": sc, "forward": fwd, "byTf": {str(tf): score([s for s in T if s["tf"] == tf]) for tf in SNAPS},
                     "bands": bands(T), "variants": vs, "gate": gate}
     wl, wa = fit_both(S)
+    # what the page shows as its call: whichever version has been more accurate on windows it had not seen
+    call = "anchor" if sc["anchor"] <= sc["learned"] and (not fwd["n"] or fwd["anchor"] <= fwd["learned"]) else "live"
     dump("report.json", rep)
     dump("weights.json", {"schema": 3, "updated": stamp, "synthetic": synthetic, "windows": nwin(S), "samples": len(S),
                           "features": FEATURES, "w": [round(v, 5) for v in wl],
-                          "anchorFeatures": ANCHOR, "anchor": [round(v, 5) for v in wa], "useLearned": gate["useLearned"]})
+                          "anchorFeatures": ANCHOR, "anchor": [round(v, 5) for v in wa], "useLearned": gate["useLearned"], "call": call,
+                          "trainedTo": {str(tf): max((s["start"] + tf for s in S if s["tf"] == tf), default=None) for tf in SNAPS}, **({"hour": hw} if hw else {})})
     print(json.dumps({"score": sc, "forward": fwd, "gate": gate, "live": live}))
 
 def fixtures():
@@ -403,7 +417,7 @@ def fixtures():
         p = 50000.; c = []
         for i in range(67):
             o = p; p *= math.exp(rnd.gauss(0, .0004)); c.append({"t": i * 60, "lo": min(o, p) * .9999, "hi": max(o, p) * 1.0001, "o": o, "c": p, "v": rnd.uniform(1, 9)})
-        tf = rnd.choice((300, 900)); left = rnd.choice(SNAPS[tf] + (35, 20)); K = p * math.exp(rnd.gauss(0, .0008)); m = rnd.uniform(.03, .97); off = rnd.random() < .7
+        tf = rnd.choice((300, 900, 3600)); left = rnd.choice(SNAPS.get(tf, (2700, 1800, 900, 300, 120)) + (35, 20)); K = p * math.exp(rnd.gauss(0, .0008)); m = rnd.uniform(.03, .97); off = rnd.random() < .7
         wl = [rnd.gauss(0, .5) for _ in FEATURES]; wa = [rnd.gauss(0, .3) for _ in ANCHOR]
         r = raw_model(c, p, K, left, tf, off)
         osg, mom, flow, cadj, avg = 3e-5, rnd.uniform(-.01, .01), rnd.uniform(-.01, .01), original_chart(c, p, 3e-5, left, tf), p * 1.0002

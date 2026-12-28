@@ -19,7 +19,7 @@ export function sigma(c) {
   }
   return w && s > 0 ? Math.sqrt(s / w) : null;
 }
-export const settleSd = (sg, left) => left > 60 ? sg * Math.sqrt(left - 40) : (left / 60) * sg * Math.sqrt(left / 3);
+export const settleSd = (sg, left, tf = 300) => tf === 3600 ? sg * Math.sqrt(left) : left > 60 ? sg * Math.sqrt(left - 40) : (left / 60) * sg * Math.sqrt(left / 3);
 export function chartAdj(c, price, sg, el) {
   const n = c.length - 1; if (n < 65) return 0;
   const sm = sg * Math.sqrt(60), t15 = Math.log(price / c[n - 15].c) / (sm * Math.sqrt(15)), m5 = Math.log(price / c[n - 5].c) / (sm * Math.sqrt(5));
@@ -34,14 +34,14 @@ export function chartAdj(c, price, sg, el) {
 // c = completed 1-minute candles, oldest first. fwd = expected settlement price (differs from price only in the last 60s).
 export function rawModel(c, price, K, left, tf, official = true, fwd = null) {
   const sg = sigma(c); if (!sg || c.length < 66 || left <= 0) return null;
-  const sd = settleSd(sg, left), el = clamp(1 - left / tf, 0, 1); fwd = fwd || price;
+  const sd = settleSd(sg, left, tf), el = clamp(1 - left / tf, 0, 1); fwd = fwd || price;
   const z = Math.log(fwd / K) / Math.max(sd, 1e-9);
   const mom = clamp(Math.log(price / c[c.length - 2].c) / (sg * Math.sqrt(60)) / 2, -1, 1) * .01, cadj = chartAdj(c, price, sg, el);
   const raw = clamp(.5 + (clamp(Phi(z) + mom, 0, 1) - .5) * (official ? .85 : .75) + cadj, .02, .98);
   return { raw, sg, sd, el, z: clamp(z, -3, 3), mom, cadj, fwd };
 }
-export const feats = (r, mkt, tf) => { const lr = logit(r.raw); return [1, lr, (mkt - r.raw) * 4, r.cadj * 20, r.mom * 20, tf === 900 ? .5 : -.5, r.el - .5, clamp(Math.log(r.sg / 2e-5), -1.5, 1.5), r.z / 3, lr * (r.el - .5)]; };
-export const anchorFeats = (r, mkt, tf) => { const lm = logit(mkt, .002), g = logit(r.raw) - lm; return [g, g * (r.el - .5), g * (tf === 900 ? .5 : -.5), lm]; };
+export const feats = (r, mkt, tf) => { const lr = logit(r.raw); return [1, lr, (mkt - r.raw) * 4, r.cadj * 20, r.mom * 20, tf === 3600 ? 0 : tf === 900 ? .5 : -.5, r.el - .5, clamp(Math.log(r.sg / 2e-5), -1.5, 1.5), r.z / 3, lr * (r.el - .5)]; };
+export const anchorFeats = (r, mkt, tf) => { const lm = logit(mkt, .002), g = logit(r.raw) - lm; return [g, g * (r.el - .5), g * (tf === 3600 ? 0 : tf === 900 ? .5 : -.5), lm]; };
 export const pLive = (w, r, mkt, tf) => clamp(sigmoid(dot(w, feats(r, mkt, tf))), .02, .98);
 export const pAnchor = (w, r, mkt, tf) => clamp(sigmoid(logit(mkt, .002) + dot(w, anchorFeats(r, mkt, tf))), .002, .998);
 export function validWeights(d) {
@@ -49,9 +49,18 @@ export function validWeights(d) {
   return !!d && d.schema === 3 && !d.synthetic && ok(d.w, 10) && ok(d.anchor, 4);
 }
 // P(Up) from each model. Learned weights are used only if they beat the raw model on the clean holdout.
-export function predict(r, mkt, tf, W) {
-  const have = validWeights(W) && mkt != null, learned = have ? pLive(W.w, r, mkt, tf) : null;
-  return { raw: r.raw, learned, anchor: have ? pAnchor(W.anchor, r, mkt, tf) : null, favorite: mkt, live: have && W.useLearned ? learned : r.raw };
+// call = what the page shows. It is whichever version has been more accurate on windows it had not seen (set by the hourly job).
+// live = what the paper buy rule was tested with. The two are kept apart on purpose.
+export const weightsFor = (W, tf) => tf !== 3600 ? W : W?.hour ? { schema: 3, ...W.hour } : null;
+export function predict(r, mkt, tf, all) {
+  const W = weightsFor(all, tf), have = validWeights(W) && mkt != null, learned = have ? pLive(W.w, r, mkt, tf) : null, anchor = have ? pAnchor(W.anchor, r, mkt, tf) : null, live = have && W.useLearned ? learned : r.raw;
+  return { raw: r.raw, learned, anchor, favorite: mkt, live, call: have ? (W.call === 'anchor' ? anchor : live) : tf === 3600 && mkt != null ? mkt : r.raw };
+}
+// Ledger names look like btc-updown-60m-<start>. Polymarket's own address for the hourly market is spelled out in New York time.
+export function polySlug(slug) {
+  const [, , tf, s] = slug.split('-'); if (tf !== '60m') return slug;
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', month: 'long', day: 'numeric', year: 'numeric', hour: 'numeric', hour12: true }).formatToParts(new Date(+s * 1000)).map(x => [x.type, x.value]));
+  return `bitcoin-up-or-down-${p.month}-${p.day}-${p.year}-${p.hour}${p.dayPeriod}-et`.toLowerCase();
 }
 
 /* ---------- mechanical locks on the buy rule ---------- */
@@ -100,7 +109,7 @@ export function decide(i, rule) { // i: {pUp, official, quotes, rate, left, tf, 
   if (!s) return no('band', `Prices are outside ${c(rule.lo)}–${c(rule.hi)}.`);
   if (s.thin) return no('book', 'Not enough shares for sale at this size.');
   if (s.ask - s.bid > rule.maxSpread) return no('spread', `Spread is ${c(s.ask - s.bid)}. Max 3¢.`);
-  if (s.edge > .18) return no('implausible', `Edge ${pts(s.edge)} pts is implausibly large — stale book or model error. Frozen: no buy.`);
+  if (s.edge > .18) return no('implausible', `Edge ${pts(s.edge)} points looks too good to be true, so it is treated as an error.`);
   const need = rule.minEdge + (i.official || rule.minEdge < 0 ? 0 : rule.estExtra);
   if (s.edge < need - 1e-9) return no('edge', `Best edge ${pts(s.edge)} pts on ${s.side}. Need ${pts(need)}.`);
   let max = s.ask; for (let a = s.ask; a < .99; a += .01) if (s.p - a - rule.slip - fee(a + rule.slip, i.rate) >= need) max = a;
@@ -108,11 +117,11 @@ export function decide(i, rule) { // i: {pUp, official, quotes, rate, left, tf, 
 }
 
 /* ---------- ledger + guardrails ---------- */
-export const emptyLedger = () => ({ v: 3, trades: [], shadow: [], obs: {}, windows: [], strikes: [], contests: [], active: null, agg: {}, brier: {}, duel: {}, calls: [] });
+export const emptyLedger = () => ({ v: 3, trades: [], shadow: [], obs: {}, windows: [], strikes: [], contests: [], active: null, agg: {}, brier: {}, duel: {}, seen: {}, calls: [] });
 export function fixLedger(L) { // tolerate missing or damaged fields
   const e = emptyLedger(); if (!L || typeof L !== 'object') return e;
   for (const k of ['trades', 'shadow', 'windows', 'strikes', 'contests', 'calls']) e[k] = Array.isArray(L[k]) ? L[k] : [];
-  for (const k of ['agg', 'brier', 'duel']) if (L[k] && typeof L[k] === 'object') e[k] = L[k];
+  for (const k of ['agg', 'brier', 'duel', 'seen']) if (L[k] && typeof L[k] === 'object') e[k] = L[k];
   e.obs = L.obs && typeof L.obs === 'object' && !Array.isArray(L.obs) ? L.obs : {}; e.active = e.contests.some(c => c.id === L.active) ? L.active : null; return e;
 }
 export const isOpen = t => t.pl == null; // stays open until paid out, not just until the clock ends
@@ -208,7 +217,13 @@ export function settleWindow(L, slug, out, final, now) {
     a.n++; a.win += w; a.cost += s.cost; a.r += r; a.r2 += r * r; return false;
   });
   const o = L.obs[slug];
-  if (o) {
+  if (o?.call != null) { // the calls this device made while the page was open, by market
+    const y = +(out === 'Up'), tf = parseInt(slug.split('-')[2]) * 60, a = L.seen[tf] ??= { n: 0, b: 0, h: 0, m: 0, mn: 0 };
+    a.n++; a.b += (o.call - y) ** 2; a.h += +((o.call >= .5) === !!y); if (o.mkt != null) { a.mn++; a.m += (o.mkt - y) ** 2; }
+    L.calls = [{ slug, call: o.call, mkt: o.mkt, out, at: now }, ...L.calls].slice(0, 100);
+  }
+  if (o && slug.includes('-60m-')) delete L.obs[slug];
+  else if (o) {
     const b = L.brier, y = +(out === 'Up'), add = (k, p) => { b[k] = (b[k] || 0) + (p - y) ** 2; };
     if (o.raw != null && o.mkt != null) { b.n = (b.n || 0) + 1; add('raw', o.raw); add('market', o.mkt); }
     if (o.raw != null && o.learned != null) { b.nLearned = (b.nLearned || 0) + 1; add('learned', o.learned); add('rawSame', o.raw); }
@@ -220,7 +235,7 @@ export function settleWindow(L, slug, out, final, now) {
 const PAIRS = [['learned', 'orig'], ['orig', 'mkt'], ['learned', 'mkt']];
 function gradeDuel(L, slug, o, y, out, now) {
   const D = L.duel, tf = parseInt(slug.split('-')[2]) * 60, sq = p => (p - y) ** 2, hit = p => +((p >= .5) === !!y);
-  if (o.orig != null) { const a = D.all ??= { n: 0, b: 0, h: 0 }; a.n++; a.b += sq(o.orig); a.h += hit(o.orig); L.calls = [{ slug, orig: o.orig, learned: o.learned, mkt: o.mkt, out, at: now }, ...L.calls].slice(0, 100); }
+  if (o.orig != null) { const a = D.all ??= { n: 0, b: 0, h: 0 }; a.n++; a.b += sq(o.orig); a.h += hit(o.orig); }
   if ([o.orig, o.learned, o.mkt].some(p => p == null)) return;
   const g = D[tf] ??= { n: 0 }, add = (k, v) => { g[k] = (g[k] || 0) + v; }; g.n++;
   for (const k of ['orig', 'learned', 'mkt']) { add('b_' + k, sq(o[k])); add('h_' + k, hit(o[k])); }

@@ -1,33 +1,30 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; connect-src 'self' https://gamma-api.polymarket.com https://clob.polymarket.com https://api.exchange.coinbase.com wss://ws-subscriptions-clob.polymarket.com wss://ws-feed.exchange.coinbase.com wss://ws.kraken.com wss://ws.bitstamp.net">
-<meta name="description" content="Wolf's BTC 5-minute and 15-minute prediction: the Up/Down call is kept separate from a paper-trading BUY / DO NOT BUY edge check. Model unproven, no proven bettable edge — not financial advice.">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; connect-src 'self' https://gamma-api.polymarket.com https://clob.polymarket.com https://api.exchange.coinbase.com https://data-api.binance.vision wss://ws-subscriptions-clob.polymarket.com wss://ws-feed.exchange.coinbase.com wss://ws.kraken.com wss://ws.bitstamp.net wss://data-stream.binance.vision">
+<meta name="description" content="Bitcoin Up or Down calls for the 5-minute, 15-minute and hourly markets, graded around the clock against the market's own price. Paper only. No proven edge.">
 <meta name="theme-color" content="#0d1b2a"><meta name="color-scheme" content="dark">
-<link rel="canonical" href="https://agentgc.github.io/BTC-/">
-<meta property="og:type" content="website"><meta property="og:site_name" content="Wolf's BTC Prediction">
-<meta property="og:title" content="Wolf's BTC Prediction — 5M / 15M">
-<meta property="og:description" content="Up/Down call kept separate from a paper-trading BUY / DO NOT BUY edge check. Model unproven, no proven bettable edge — not financial advice.">
-<meta property="og:url" content="https://agentgc.github.io/BTC-/">
-<meta name="twitter:card" content="summary"><meta name="twitter:title" content="Wolf's BTC Prediction — 5M / 15M">
-<meta name="twitter:description" content="Up/Down call kept separate from a paper-trading BUY / DO NOT BUY edge check. Model unproven — not financial advice.">
-<title>BTC 5M / 15M Predictor</title><link rel="stylesheet" href="style.css"></head><body>
-<header><div><h1>BTC 5M / 15M</h1><p id="verdict">Paper only. Loading track record…</p><p><small>BTC v3.1.0 · schema-3 learned weights (10 + 4 anchor) · paper only</small></p></div><img src="wolf.svg" alt="Wolf badge" width="52" height="52"></header>
+<link rel="canonical" href="https://agentgc.github.io/BTC-/"><link rel="icon" href="wolf.svg" type="image/svg+xml">
+<meta property="og:type" content="website"><meta property="og:site_name" content="Wolf's BTC Predictor">
+<meta property="og:title" content="Wolf's BTC Predictor: 5 minute, 15 minute, 1 hour">
+<meta property="og:description" content="Up or Down calls, graded around the clock against the market's own price. Paper only. No proven edge.">
+<meta property="og:url" content="https://agentgc.github.io/BTC-/"><meta name="twitter:card" content="summary">
+<title>Wolf's BTC Predictor</title><link rel="stylesheet" href="style.css?v=4.0.0"></head><body>
+<header><img src="wolf.svg" alt="" width="44" height="44"><div><h1>BTC Predictor</h1><p id="status">Loading the record…</p></div></header>
 <div id="alert" class="alert" role="status" hidden></div>
-<div id="feeds" class="chips"></div>
-<main><section class="card" id="c300"></section><section class="card" id="c900"></section></main>
-<section><h2>Track record</h2><div id="honest"></div></section>
-<section><h2>How to read this — honesty summary</h2>
-<p>The Up/Down call is separate from the paper-trading BUY / DO NOT BUY decision. A direction call is not by itself a buy signal.</p>
-<ul>
-<li><b>No proven bettable edge.</b> Percentages are estimates, not guarantees, and this is not financial advice.</li>
-<li><b>Paper only.</b> The ledger records simulated trades in your browser; it does not place real orders.</li>
-<li><b>Estimated strikes are weaker</b> and require extra edge.</li>
-<li><b>Stakes are capped</b> at quarter-Kelly, at most $10, and $5 until 100 paper trades have settled. An apparent edge over 18 points is treated as a stale book or model error and produces DO NOT BUY.</li>
-<li><b>Buying cheap because it “comes back” is averaging down, not an edge.</b> The price falling is usually information against you, not a sale.</li>
-</ul></section>
-<section><h2>Contest</h2><div id="contest"></div></section>
-<section><h2>Paper bets</h2><div id="ledger"></div><button data-act="csv">Export CSV</button><button data-act="backup">Backup all</button><button data-act="wipe">Reset</button></section>
-<section><details><summary>Practice settings</summary><div id="set"></div><button data-act="sound">Sound: off</button></details></section>
-<script type="module" src="js/app.js"></script>
-<noscript><div class="alert">BTC 5M / 15M Predictor needs JavaScript. It estimates whether BTC ends a 5-minute or 15-minute window Up or Down and keeps that call separate from a paper-trading BUY / DO NOT BUY edge check. Model unproven, no proven bettable edge — not financial advice.</div></noscript>
+<div id="tabs" role="tablist" aria-label="Market"><button role="tab" data-tf="300" aria-controls="c300" aria-selected="true"><span>5 min</span><b>–</b></button><button role="tab" data-tf="900" aria-controls="c900" aria-selected="false"><span>15 min</span><b>–</b></button><button role="tab" data-tf="3600" aria-controls="c3600" aria-selected="false"><span>1 hour</span><b>–</b></button></div>
+<main><section class="card on" id="c300"></section><section class="card" id="c900"></section><section class="card" id="c3600"></section></main>
+<section><h2>How accurate is it?</h2><div id="record"></div></section>
+<section><h2>Can it make money?</h2><div id="money"></div></section>
+<section><h2>Paper bets</h2><div id="ledger"></div><div id="device"></div><button data-act="csv">Export CSV</button><button data-act="backup">Back up</button><button data-act="wipe">Reset</button>
+<details><summary>Practice settings</summary><div id="set"></div><button data-act="sound">Sound: off</button></details>
+<details><summary>Contest practice</summary><div id="contest"></div></details></section>
+<section class="plain"><h2>How to read this</h2><ul>
+<li><b>Up or Down</b> is the model's best estimate of where Bitcoin finishes against the price to beat. It is a chance, not a promise.</li>
+<li><b>Paper buy</b> is separate. It only appears when the estimate beats the price after fees by 7 points. Nothing here places a real order.</li>
+<li><b>The gold mark</b> on each bar is what the market thinks. Matching it is hard. Beating it after fees has not been shown.</li>
+<li><b>The hourly market is different.</b> It settles on Binance's one-hour candle, so it uses Binance prices and keeps its own record.</li></ul>
+<div id="feeds" class="chips"></div></section>
+<footer><p>Version 4.0.0. For information only, not financial advice. 21+ where legal. Gambling problem? Call 1-800-GAMBLER.</p></footer>
+<script type="module" src="js/app.js?v=4.0.0"></script>
+<noscript><div class="alert">This page needs JavaScript to load live prices.</div></noscript>
 </body></html>

@@ -1,7 +1,7 @@
 """Fake market whose price is exactly fair. A sound backtest must NOT find an edge here."""
 import json,math,os,random,subprocess,sys,tempfile,shutil
 rnd=random.Random(int(sys.argv[1]) if len(sys.argv)>1 else 3)
-d=tempfile.mkdtemp();shutil.copy('rules.json',d);os.mkdir(d+'/learn');shutil.copy('learn/train.py',d+'/learn')
+d=tempfile.mkdtemp();shutil.copy('rules.json',d);shutil.copy('original.json',d);os.mkdir(d+'/learn');shutil.copy('learn/train.py',d+'/learn')
 T0=1700000100//900*900;N=14*86400//10;sg=2.6e-5;x=[math.log(50000)]
 for _ in range(N): x.append(x[-1]+rnd.gauss(0,sg*math.sqrt(10)))
 px=lambda i:math.exp(x[i]);tw=lambda i:sum(px(j) for j in range(i-5,i+1))/6
