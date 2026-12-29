@@ -1,11 +1,14 @@
-import * as C from './core.js?v=4.1.1';
+import * as C from './core.js?v=4.2.0';
 const $ = (s, r = document) => r.querySelector(s), K = 'ledger3';
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 const usd = (x, d = 2) => x == null ? '–' : (x < 0 ? '-$' : '$') + Math.abs(x).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
 const pct = (x, d = 1) => x == null ? '–' : (x * 100).toFixed(d) + '%', cents = x => x == null ? '–' : +(x * 100).toFixed(1) + '¢', pts = x => (x >= 0 ? '+' : '') + (x * 100).toFixed(1);
 const ct = t => new Date(t).toLocaleTimeString('en-US', { timeZone: 'America/Chicago', hour: 'numeric', minute: '2-digit' });
 const table = (rows, head) => `<table>${head ? '<tr>' + head.map(h => `<th>${h}</th>`).join('') + '</tr>' : ''}${rows.map(r => '<tr>' + r.map(c => `<td>${c}</td>`).join('') + '</tr>').join('')}</table>`;
-const setHtml = (el, h) => { if (el && el._h !== h) { el._h = h; el.innerHTML = h; } }; // touch the page only when something changed
+const D = (el, s) => { if (el.textContent !== s) el.textContent = s; };
+const setHtml = (el, h) => { // touch the page only when something changed, and keep open sections open
+  if (!el || el._h === h) return; const open = [...el.querySelectorAll('details')].map(d => d.open), y = $('.scroll', el)?.scrollTop; el._h = h; el.innerHTML = h;
+  el.querySelectorAll('details').forEach((d, i) => { d.open = !!open[i]; }); if (y) { const s = $('.scroll', el); if (s) s.scrollTop = y; } };
 let skew = 0; const skews = [], now = () => Date.now() + skew;
 const getJson = async (u, ms = 8000) => { const r = await fetch(u, { signal: AbortSignal.timeout(ms) }); if (!r.ok) throw Error('HTTP ' + r.status); return r.json(); };
 
@@ -96,8 +99,12 @@ async function logCall(m, x) {
   const at = AT[m.tf]; if (x.left > at || x.left <= at - 4 || L.obs[m.slug] || !x.p) return;
   await tx(l => { l.obs[m.slug] ??= { call: x.p.call, raw: x.p.raw, learned: x.p.learned, mkt: x.mkt }; });
 }
+async function logPath(m, x) {
+  const i = C.markDue(m.tf, x.left); if (i < 0 || !x.p || x.mkt == null || L.path[m.slug]?.[i ? 'end' : 'start']) return;
+  await tx(l => C.notePath(l, m.slug, i, { p: x.p.call, price: x.md, strike: x.official ? x.strike : null }));
+}
 async function act(m, x) {
-  await logCall(m, x);
+  await logCall(m, x); await logPath(m, x);
   if (!R || !x.p) return x.d = { no: files.rules === 'failed' ? 'Rules file failed to load.' : m.err || (x.gap ? 'Page was asleep. Skipping this finish.' : !x.feeds ? 'Connecting to prices…' : !x.candlesOk ? 'Loading price history…' : !x.strike ? 'Waiting for the price to beat…' : 'Waiting for data…') };
   if (m.tf === 3600) return x.d = { no: 'New market. Calls are graded, but no paper bets until it has its own proof.', watch: 1 };
   // shadow variants and the calibration sample: no money, one row per window
@@ -124,7 +131,7 @@ async function exits() {
 let settling = false; const tries = {};
 async function settle() {
   if (settling) return; settling = true;
-  try { const due = new Set([...L.trades.filter(t => !t.out), ...L.shadow].map(t => t.slug).concat(Object.keys(L.obs)));
+  try { const due = new Set([...L.trades.filter(t => !t.out), ...L.shadow].map(t => t.slug).concat(Object.keys(L.obs), Object.keys(L.path)));
     for (const slug of due) { const [, , tf, s] = slug.split('-'); if (now() / 1000 < +s + parseInt(tf) * 60 + 10 || (tries[slug]?.at || 0) > now()) continue;
       try { const e = await getJson(api + C.polySlug(slug)), k = e.markets[0], p = JSON.parse(k.outcomePrices).map(Number); if (!k.closed || !p.includes(1)) throw 0; const out = JSON.parse(k.outcomes)[p.indexOf(1)];
         await tx(l => C.settleWindow(l, slug, out, +e.eventMetadata?.finalPrice || null, now())); delete tries[slug]; renderPanels();
@@ -136,40 +143,74 @@ let sound = false, ac; function beep(t) { if (!sound) return; const o = ac.creat
 const cards = {}, seen = new WeakMap(), io = window.IntersectionObserver ? new IntersectionObserver(es => es.forEach(e => seen.set(e.target, e.isIntersecting)), { rootMargin: '600px' }) : null;
 for (const tf of TFS) { const el = $('#c' + tf); el.classList.add('wait'); el.innerHTML = `<div class="head"><h2>${NAME[tf]}</h2><span class="clock">–:––</span></div>
 <div class="call" aria-live="off"><b class="dir">–</b><span class="chance"></span></div><div class="gauge" aria-hidden="true"><i></i><u></u></div><p class="versus">Loading…</p>
+<div class="path"><div><small>Start call</small><b class="b0">–</b><small class="s0"></small></div><i aria-hidden="true">→</i><div><small>End call</small><b class="b1">–</b><small class="s1"></small></div></div><p class="story"></p>
 <canvas role="img" aria-label="BTC price, the price to beat, and where the model expects it to finish"></canvas><dl class="px"><div><dt>To beat</dt><dd class="beat">–</dd></div><div><dt>Now</dt><dd class="now">–</dd></div><div><dt>Expected</dt><dd class="proj">–</dd></div></dl>
 <div class="bet"><b class="verdict">No bet</b><p class="why">Loading market…</p></div><details><summary>Numbers</summary><div class="edges"></div><div class="nums"></div><a class="b" target="_blank" rel="noopener">Open this market</a></details>`;
-  cards[tf] = Object.fromEntries(['clock', 'dir', 'chance', 'versus', 'verdict', 'why', 'beat', 'now', 'proj', 'edges', 'nums', 'bet', 'call'].map(k => [k, $('.' + k, el)])); cards[tf].cv = $('canvas', el); cards[tf].a = $('a', el); cards[tf].g = $('.gauge i', el); cards[tf].u = $('.gauge u', el); cards[tf].el = el; cards[tf].tab = $(`#tabs [data-tf="${tf}"]`); io?.observe(cards[tf].cv); }
+  cards[tf] = Object.fromEntries(['clock', 'dir', 'chance', 'versus', 'verdict', 'why', 'beat', 'now', 'proj', 'edges', 'nums', 'bet', 'call', 'story'].map(k => [k, $('.' + k, el)])); cards[tf].cv = $('canvas', el); for (const i of [0, 1]) cards[tf]['p' + i] = { b: $('.b' + i, el), s: $('.s' + i, el) }; cards[tf].a = $('a', el); cards[tf].g = $('.gauge i', el); cards[tf].u = $('.gauge u', el); cards[tf].el = el; cards[tf].tab = $(`#tabs [data-tf="${tf}"]`); io?.observe(cards[tf].cv); }
 function pick(tf) { for (const t of TFS) { cards[t].el.classList.toggle('on', t === tf); cards[t].tab.setAttribute('aria-selected', t === tf); } try { sessionStorage.setItem('tf', tf); } catch { /* optional */ } }
 $('#tabs').addEventListener('click', e => { const b = e.target.closest('[data-tf]'); if (b) { pick(+b.dataset.tf); loop(); } });
 pick(+(() => { try { return sessionStorage.getItem('tf'); } catch { return 0; } })() || 300);
+const lean = p => `${p >= .5 ? 'Up' : 'Down'} ${pct(Math.max(p, 1 - p), 0)}`, mmss = s => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+function renderPath(c, m, x) { // this window: the call at the start, the call at the end
+  const w = L.path[m.slug] || {}, [a, b] = C.MARKS[m.tf], put = (el, s, at, miss) => { D(el.b, s ? lean(s.p) : x.left > at ? 'Not yet' : miss); D(el.s, s ? `BTC ${usd(s.price, 0)}` : x.left > at ? `locks at ${mmss(at)} left` : 'opened too late'); el.b.dataset.d = s ? (s.p >= .5 ? 'up' : 'dn') : ''; };
+  put(c.p0, w.start, a, 'Missed'); put(c.p1, w.end, b, 'Missed'); const p = w.end?.p ?? x.p?.call;
+  D(c.story, w.start && p != null ? C.pathStory(w.start.p, p) + (w.end ? '.' : ' so far.') : 'Each call locks once.');
+}
 function render(m, x) {
-  const c = cards[m.tf], l = Math.max(0, Math.floor(x.left)), p = x.p?.call, t = L.trades.find(t => t.slug === m.slug && C.isOpen(t)), D = (el, s) => { if (el.textContent !== s) el.textContent = s; };
+  const c = cards[m.tf], l = Math.max(0, Math.floor(x.left)), p = x.p?.call, t = L.trades.find(t => t.slug === m.slug && C.isOpen(t));
   const up = p >= .5, close = p != null && Math.abs(p - .5) < .03, time = `${Math.floor(l / 60)}:${String(l % 60).padStart(2, '0')}`;
   D(c.clock, time); D(c.dir, p == null ? '–' : close ? 'Toss-up' : up ? 'Up' : 'Down'); D(c.chance, p == null ? '' : pct(Math.max(p, 1 - p), 0)); c.call.dataset.d = p == null || close ? '' : up ? 'up' : 'dn';
   c.el.classList.toggle('wait', p == null); const g = (p ?? .5) * 100 + '%', u = x.mkt == null ? '' : x.mkt * 100 + '%'; if (c.g.style.width !== g) c.g.style.width = g; if (c.u.style.left !== u) { c.u.style.left = u; c.u.hidden = !u; }
   D(c.versus, p == null ? (x.d?.no || 'Loading…') : x.mkt == null ? 'Waiting for the market price' : `Market says ${x.mkt >= .5 ? 'Up' : 'Down'} ${pct(Math.max(x.mkt, 1 - x.mkt), 0)}`);
   D(c.tab.lastElementChild, p == null ? '–' : close ? 'Toss-up' : `${up ? 'Up' : 'Down'} ${pct(Math.max(p, 1 - p), 0)}`); c.tab.dataset.d = c.call.dataset.d;
-  D(c.beat, x.strike ? usd(x.strike, 0) + (x.official ? '' : ' est.') : '–'); D(c.now, usd(x.md, 0)); D(c.proj, x.r ? usd(x.r.fwd, 0) : '–'); const href = 'https://polymarket.com/event/' + C.polySlug(m.slug); if (c.a.href !== href) c.a.href = href;
+  D(c.beat, x.strike ? usd(x.strike, 0) + (x.official ? '' : ' est.') : '–'); D(c.proj, x.r ? usd(x.r.fwd, 0) : '–'); const href = 'https://polymarket.com/event/' + C.polySlug(m.slug); if (c.a.href !== href) c.a.href = href;
   const buy = !t && x.d?.side && !x.block, side = t?.side || (buy && x.d.side); c.bet.dataset.d = side === 'Up' ? 'up' : side ? 'dn' : ''; D(c.verdict, t ? `Paper bet open: ${t.side}` : buy ? `Paper buy: ${side}` : x.d?.watch ? 'Watching only' : 'No bet');
   D(c.why, t ? `${usd(t.stake)} at ${cents(t.fill)} incl. slippage.${t.max ? ` Do not chase above ${cents(t.max)}.` : ''} Wins ${usd(t.shares - t.stake)} or loses ${usd(t.stake)}.` : x.block || x.d?.no || '');
-  if (!c.nums.parentElement.open) { draw(c.cv, m, x); return; }
+  renderPath(c, m, x); aim(m, x); if (!c.nums.parentElement.open) return;
   const need = R ? R.live.minEdge + (x.official ? 0 : R.live.estExtra) : null;
   setHtml(c.edges, R && m.tf !== 3600 ? table(['Up', 'Down'].map(s => { const q = C.sideQuote(s, x.p?.live, x.quotes[s], m.rate, R.live, 5); return [s, cents(q?.ask), q?.fill ? cents(q.cost) : '–', q?.fill ? `<span class="${q.edge >= need ? 'good' : ''}">${pts(q.edge)}</span>` : '–', '+' + (need * 100).toFixed(0)]; }), ['Side', 'Price', 'With fees', 'Edge', 'Need']) : '');
   setHtml(c.nums, table([['Distance to beat', x.md && x.strike ? usd(x.md - x.strike) : '–'], ['Likely finish (68%)', x.r ? `${usd(x.lo, 0)} to ${usd(x.hi, 0)}` : '–'], ['Market', pct(x.mkt)], ['Price maths alone', pct(x.p?.raw)], ['Learned model', pct(x.p?.learned)], ['Learned, starting from the market', pct(x.p?.anchor)], ['Fee rate', m.rate ?? '–']]) + `<small>${x.official || !x.strike ? '' : 'The price to beat is an estimate until Polymarket posts it. Estimated windows need 2 more points of edge. '}${esc(m.rules)}</small>`);
-  draw(c.cv, m, x);
 }
-function draw(cv, m, x) {
-  if (io && seen.get(cv) === false) return; const dpr = Math.min(devicePixelRatio || 1, 2), w = cv.clientWidth, h = 120; if (!w) return;
-  if (cv.width !== Math.round(w * dpr)) { cv.width = Math.round(w * dpr); cv.height = h * dpr; } const g = cv.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, w, h); g.font = '12px system-ui,sans-serif';
-  const from = now() / 1000 - ({ 300: 900, 900: 2700, 3600: 5400 })[m.tf], P = candles.filter(c => c.t + 60 >= from).map(c => [c.t + 60, c.c]).filter(q => q[0] <= now() / 1000); if (x.md) P.push([now() / 1000, x.md]);
-  if (P.length < 2) { g.fillStyle = '#9fb0c3'; g.fillText(candlesAt ? 'Waiting for prices…' : 'Loading chart…', 12, 62); return; }
-  const ys = P.map(q => q[1]).concat([x.strike, x.lo, x.hi].filter(Boolean)); let lo = Math.min(...ys), hi = Math.max(...ys); const pad = (hi - lo) * .12 || 10; lo -= pad; hi += pad;
-  const X = t => 6 + (t - P[0][0]) / (m.end - P[0][0]) * (w - 14), Y = v => 6 + (hi - v) / (hi - lo) * (h - 12), nowX = X(now() / 1000);
-  if (x.r) { g.fillStyle = 'rgba(94,224,160,.16)'; g.beginPath(); g.moveTo(nowX, Y(x.md)); g.lineTo(X(m.end), Y(x.hi)); g.lineTo(X(m.end), Y(x.lo)); g.fill(); }
-  g.strokeStyle = 'rgba(169,188,208,.3)'; g.setLineDash([2, 3]); g.beginPath(); g.moveTo(X(m.start), 0); g.lineTo(X(m.start), h); g.stroke();
-  if (x.strike) { g.strokeStyle = g.fillStyle = '#e0b04a'; g.setLineDash([6, 4]); g.beginPath(); g.moveTo(0, Y(x.strike)); g.lineTo(w, Y(x.strike)); g.stroke(); const y = Y(x.strike); g.fillText('to beat', 6, y > 20 ? y - 5 : y + 14); }
-  g.setLineDash([]); g.strokeStyle = '#e9f0f7'; g.lineWidth = 2; g.lineJoin = 'round'; g.beginPath(); P.forEach((q, i) => g[i ? 'lineTo' : 'moveTo'](X(q[0]), Y(q[1]))); g.stroke(); g.lineWidth = 1;
-  if (x.r) { g.fillStyle = '#5ee0a0'; g.beginPath(); g.arc(X(m.end), Y(x.r.fwd), 4, 0, 7); g.fill(); }
+/* ---------- chart: eased between price ticks, redrawn only while it is on screen ---------- */
+const still = matchMedia('(prefers-reduced-motion: reduce)'), LEAD = { 300: 300, 900: 600, 3600: 1800 }, STEP = { 300: 2, 900: 5, 3600: 20 }, G = {};
+// Fixed time slots keep old points still: only the newest end of the line moves.
+function trace(m) {
+  const from = m.start - LEAD[m.tf], step = STEP[m.tf], slots = new Map(), mins = new Set();
+  for (const q of med) { const t = q.t / 1000; if (t < from) continue; mins.add(Math.round(t / 60)); const k = Math.floor(t / step), s = slots.get(k); if (s) { s[1] += q.p; s[2]++; } else slots.set(k, [k * step + step / 2, q.p, 1]); }
+  const P = [...slots.values()].map(s => [s[0], s[1] / s[2]]); for (const c of candles) { const t = c.t + 60; if (t >= from && t <= now() / 1000 && !mins.has(t / 60)) P.push([t, c.c]); }
+  return P.sort((a, b) => a[0] - b[0]);
+}
+function aim(m, x) { // once a second: where the chart should be heading
+  const s = G[m.tf] ??= { v: {} }, P = trace(m); if (s.start !== m.start) { s.start = m.start; s.at = null; } s.m = m; s.P = P; s.r = !!x.r;
+  const a = L.path[m.slug]?.start; s.mark = a ? [m.end - C.MARKS[m.tf][0], a.price, a.p >= .5] : null;
+  const ys = P.map(q => q[1]).concat([x.md, x.strike, x.lo, x.hi].filter(Boolean)); if (!ys.length) return;
+  let lo = Math.min(...ys), hi = Math.max(...ys); const pad = (hi - lo) * .14 || 10;
+  s.to = { lo: lo - pad, hi: hi + pad, strike: x.strike, clo: x.lo, chi: x.hi, fwd: x.r?.fwd, from: m.start - LEAD[m.tf], end: m.end };
+}
+function curve(g, Q) { g.moveTo(Q[0][0], Q[0][1]); for (let i = 1; i < Q.length - 1; i++) g.quadraticCurveTo(Q[i][0], Q[i][1], (Q[i][0] + Q[i + 1][0]) / 2, (Q[i][1] + Q[i + 1][1]) / 2); g.lineTo(...Q.at(-1)); }
+function draw(tf, dt) {
+  const s = G[tf], cv = cards[tf].cv, w = cv.clientWidth, h = cv.clientHeight; if (!w || !h) return; const dpr = Math.min(devicePixelRatio || 1, 2), W_ = Math.round(w * dpr), H_ = Math.round(h * dpr);
+  if (cv.width !== W_ || cv.height !== H_) { cv.width = W_; cv.height = H_; } const g = cv.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, w, h); g.font = '12px system-ui,sans-serif';
+  const p = median(fresh()), t = now() / 1000; if (!s?.to || !s.P.length || (!p && !s.v.px)) { g.fillStyle = '#a4b6c9'; g.fillText(candlesAt ? 'Waiting for prices…' : 'Loading chart…', 12, h / 2); return; }
+  const v = s.v, go = (k, to, ms) => { v[k] = to == null ? null : v[k] == null || still.matches || dt > 1000 ? to : v[k] + (to - v[k]) * (1 - Math.exp(-dt / ms)); };
+  go('px', p ?? v.px, 220); for (const k of ['lo', 'hi', 'strike', 'from', 'end']) go(k, s.to[k], 320); for (const k of ['clo', 'chi', 'fwd']) go(k, s.to[k], 500);
+  D(cards[tf].now, usd(v.px, 0));
+  const X = q => 2 + (q - v.from) / (v.end - v.from) * (w - 12), Y = q => 8 + (v.hi - q) / (v.hi - v.lo) * (h - 28), nx = Math.min(X(t), w - 10), ny = Y(v.px), up = v.strike ? v.px >= v.strike : true, col = v.strike ? (up ? '79,211,154' : '255,138,143') : '164,182,201', base = h - 20;
+  const Q = s.P.filter(q => q[0] < t - STEP[tf]).map(q => [X(q[0]), Y(q[1])]).filter(q => q[0] < nx - 1); Q.push([nx, ny]);
+  g.strokeStyle = 'rgba(164,182,201,.28)'; g.lineWidth = 1; g.beginPath(); g.moveTo(X(s.m.start), 0); g.lineTo(X(s.m.start), base); g.stroke();
+  g.fillStyle = '#a4b6c9'; g.textAlign = 'left'; g.fillText(ct(s.m.start * 1000), Math.max(2, X(s.m.start) - 2), h - 4); g.textAlign = 'right'; g.fillText(ct(s.m.end * 1000), w - 2, h - 4); g.textAlign = 'left';
+  if (s.r && v.clo != null) { const f = g.createLinearGradient(nx, 0, w, 0); f.addColorStop(0, 'rgba(164,182,201,.04)'); f.addColorStop(1, 'rgba(164,182,201,.24)'); g.fillStyle = f; g.beginPath(); g.moveTo(nx, ny); g.lineTo(X(v.end), Y(v.chi)); g.lineTo(X(v.end), Y(v.clo)); g.fill(); }
+  if (Q.length > 1) { const f = g.createLinearGradient(0, 0, 0, base); f.addColorStop(0, `rgba(${col},.26)`); f.addColorStop(1, `rgba(${col},0)`); g.fillStyle = f; g.beginPath(); curve(g, Q); g.lineTo(nx, base); g.lineTo(Q[0][0], base); g.fill();
+    g.strokeStyle = `rgb(${col})`; g.lineWidth = 2.25; g.lineJoin = g.lineCap = 'round'; g.beginPath(); curve(g, Q); g.stroke(); }
+  if (v.strike) { const y = Y(v.strike); g.strokeStyle = g.fillStyle = '#f0bf55'; g.lineWidth = 1.25; g.setLineDash([5, 5]); g.beginPath(); g.moveTo(0, y); g.lineTo(w, y); g.stroke(); g.setLineDash([]); g.fillText('to beat', 4, y > 22 ? y - 6 : y + 15); }
+  if (s.mark) { const mx = X(s.mark[0]), my = Y(s.mark[1]); g.fillStyle = '#13243a'; g.strokeStyle = '#edf3f9'; g.lineWidth = 2; g.beginPath(); g.arc(mx, my, 4.5, 0, 7); g.fill(); g.stroke(); g.fillStyle = '#edf3f9'; g.fillText('start', mx - 12, my > 26 ? my - 10 : my + 19); }
+  if (s.r && v.fwd != null) { g.fillStyle = '#edf3f9'; g.beginPath(); g.arc(X(v.end), Y(v.fwd), 3, 0, 7); g.fill(); }
+  g.fillStyle = `rgba(${col},.25)`; g.beginPath(); g.arc(nx, ny, 9, 0, 7); g.fill(); g.fillStyle = `rgb(${col})`; g.beginPath(); g.arc(nx, ny, 4.5, 0, 7); g.fill();
+}
+let lastFrame = 0;
+function frame(ts) { // on a phone only the open tab is drawn
+  if (!still.matches || ts - lastFrame > 900) { const dt = ts - lastFrame; lastFrame = ts; for (const tf of TFS) if (seen.get(cards[tf].cv) !== false && cards[tf].cv.clientWidth) draw(tf, dt); }
+  requestAnimationFrame(frame);
 }
 
 /* ---------- panels ---------- */
@@ -200,8 +241,18 @@ function renderPanels() {
   const T = L.trades.filter(t => t.out && t.kind === 'rule'), ts = C.betStats(T.map(t => ({ win: +(t.side === t.out), cost: t.cost })));
   const S_ = Object.values(L.seen).reduce((a, x) => ({ n: a.n + x.n, h: a.h + x.h }), { n: 0, h: 0 });
   setHtml($('#device'), `<p><small>On this device: ${ts.n} settled paper bets${ts.n ? `, won ${pct(ts.win)}, needed ${pct(ts.need)}` : ''}. ${S_.n} calls watched${S_.n ? `, ${pct(S_.h / S_.n)} right` : ''}. The 24/7 record above is the one to trust.</small></p>`);
-  renderContest(); renderLedger();
+  renderEnds(); renderContest(); renderLedger();
 }
+let endTf = 300;
+function renderEnds() {
+  const P = REP?.live?.path, x = P?.byTf?.[endTf], rows = C.mergeEnds(P?.latest, L.ends, endTf).slice(0, 12), chip = p => p == null ? '<b>–</b>' : `<b data-d="${p >= .5 ? 'up' : 'dn'}">${lean(p)}</b>`;
+  const [a, b] = C.MARKS[endTf].map(mmss), few = x?.n && x.n < MIN ? ` Only ${x.n} windows so far, so these will move.` : '';
+  setHtml($('#ends'), `<p class="answer">${x?.n ? `Right ${pct(x.start, 0)} of the time at the start, ${pct(x.end, 0)} by the end.` : 'The 24/7 start and end record begins with the next hourly run.'}</p>`
+    + (x?.n ? `<div class="tiles">${tile('Start call right', pct(x.start), `market ${pct(x.startMkt)}`)}${tile('End call right', pct(x.end), `market ${pct(x.endMkt)}`)}${tile('Changed sides', pct(x.flips / x.n, 0), x.flips ? `new side right ${x.flipsRight} of ${x.flips}` : 'none yet')}</div>` : '')
+    + (rows.length ? `<ol class="ends">${rows.map(r => `<li><span class="when">${ct(r.start * 1000)}</span><span class="move">${chip(r.a)}<i aria-label="then">→</i>${chip(r.b)}</span><span class="res">${r.b == null && r.a == null ? '' : `<em class="${(r.b ?? r.a) >= .5 === !!r.y ? 'good' : 'bad'}">${(r.b ?? r.a) >= .5 === !!r.y ? 'Right' : 'Wrong'}</em>`}</span><small>${r.y ? 'Up' : 'Down'} won${r.K && r.F ? `, ${usd(r.K, 0)} → ${usd(r.F, 0)}` : ''}</small></li>`).join('')}</ol>` : '')
+    + `<p><small>Start is ${a} left, end is ${b} left. The end call is right more often because most of the window is already over, and by then the price costs more too.${few}</small></p>`);
+}
+$('#endtabs').addEventListener('click', e => { const b = e.target.closest('[data-e]'); if (!b) return; endTf = +b.dataset.e; for (const x of $('#endtabs').children) x.setAttribute('aria-pressed', x === b); renderEnds(); });
 function days(D) { // our daily hit rate as bars, the market's as a tick on each
   if (!D?.length) return ''; const lo = .5, y = v => Math.max(3, Math.min(100, (v - lo) / .5 * 100)) + '%', show = D.slice(-14);
   return `<figure><div class="days">${show.map(d => `<div title="${esc(d.d)}: right ${pct(d.acc)}, market ${pct(d.acc_market)}, ${d.n} windows"><span><i data-h="${y(d.acc)}"></i><u data-b="${y(d.acc_market)}"></u></span><small>${new Date(d.d + 'T12:00Z').toLocaleDateString('en-US', { month: 'numeric', day: 'numeric' })}</small></div>`).join('')}</div><figcaption>Right calls by day, from 50% at the bottom to 100% at the top. The gold line is the market.</figcaption></figure>`;
@@ -251,7 +302,7 @@ async function loop() {
     await exits(); if (!document.hidden) { renderFeeds(); renderContest(); }
   } catch (e) { console.error(e); const a = $('#alert'); a.hidden = false; a.textContent = 'Something broke: ' + e.message + '. Refresh the page.'; } finally { running = false; }
 }
-renderPanels(); renderFeeds(); await Promise.all([loadShared(), loadCandles()]); loop();
+renderPanels(); renderFeeds(); await Promise.all([loadShared(), loadCandles()]); loop(); requestAnimationFrame(frame);
 setInterval(loop, 1000); setInterval(pollBooks, 1300); setInterval(loadCandles, 20000); setInterval(settle, 5000); setInterval(loadShared, 6e5);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) { reload(); renderPanels(); loadCandles(); } });
 

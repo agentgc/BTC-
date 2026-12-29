@@ -7,7 +7,7 @@ const close = (L, out) => C.settleWindow(L, C.openBet(L).slug, out, null, NOW + 
 
 test('Python and JavaScript models agree', () => {
   const F = JSON.parse(execFileSync('python3', ['learn/train.py', '--fixtures'], { cwd: new URL('..', import.meta.url), maxBuffer: 1e8 }));
-  for (const f of F) { const r = C.rawModel(f.c, f.price, f.K, f.left, f.tf, f.off); for (const [a, b] of [[r.raw, f.raw], [C.pLive(f.wl, r, f.mkt, f.tf), f.live], [C.pAnchor(f.wa, r, f.mkt, f.tf), f.anchor]]) assert.ok(Math.abs(a - b) < 2e-6, `${a} vs ${b}`); }
+  for (const f of F) { const r = C.rawModel(f.c, f.price, f.K, f.left, f.tf, f.off); for (const [a, b] of [[r.raw, f.raw], [C.pLive(f.wl, r, f.mkt, f.tf), f.live], [C.pAnchor(f.wa, r, f.mkt, f.tf, f.trust), f.anchor]]) assert.ok(Math.abs(a - b) < 2e-6, `${a} vs ${b}`); }
 });
 test('buy rules: 7 pts official, 9 estimated, 40-85c, costs included', () => {
   const q = a => ({ ask: a, bid: a - .01, asks: [[a, 1000]] });
@@ -62,4 +62,18 @@ test('stake caps and implausible-edge freeze', () => {
   const i = { pUp: .95, official: true, quotes: { Up: q(.6), Down: q(.41) }, rate: .05, left: 150, tf: 300, feeds: 3, spread: 0, dollars: 5 };
   assert.equal(C.decide(i, R.live).code, 'implausible');
   assert.ok(C.validWeights(JSON.parse(readFileSync(new URL('../weights.json', import.meta.url)))));
+});
+
+test('start and end calls: right moments, locked once, merged with the 24/7 record', () => {
+  assert.deepEqual([241, 240, 233, 232, 60, 53, 52].map(l => C.markDue(300, l)), [-1, 0, 0, -1, 1, 1, -1]);
+  const L = C.emptyLedger(), slug = 'btc-updown-5m-600', at = { p: .4, price: 50000, strike: 49990 };
+  assert.ok(C.notePath(L, slug, 0, at)); assert.ok(!C.notePath(L, slug, 0, { ...at, p: .9 })); assert.equal(L.path[slug].start.p, .4); C.notePath(L, slug, 1, { ...at, p: .8 });
+  C.settleWindow(L, slug, 'Up', 50010, NOW); assert.ok(!L.path[slug]); assert.equal(L.ends.length, 1);
+  const M = C.mergeEnds([[300, 900, 0, .3, .3, .1, .1, 1, 2], [900, 900, 1, .5, .5, .5, .5, 1, 2]], [...L.ends, { slug: 'btc-updown-5m-900', out: 'Up' }], 300);
+  assert.deepEqual(M.map(r => [r.start, r.y, r.a, r.b]), [[900, 0, .3, .1], [600, 1, .4, .8]]);
+  assert.equal(C.pathStory(.4, .8), 'Flipped from Down to Up'); assert.equal(C.pathStory(.4, .1), 'Held Down, 30 points surer'); assert.equal(C.pathStory(.6, .55), 'Held Up, 5 points less sure');
+});
+test('trust pulls the shown call toward the market and leaves the buy rule alone', () => {
+  const r = { raw: .7, el: .5, cadj: 0, mom: 0, sg: 2e-5, z: .5 }, W = { schema: 3, w: [0, 1, 0, 0, 0, 0, 0, 0, 0, 0], anchor: [.4, 0, 0, 0], call: 'anchor', useLearned: true };
+  const full = C.predict(r, .5, 300, W), half = C.predict(r, .5, 300, { ...W, trust: .5 }); assert.ok(half.call > .5 && half.call < full.call); assert.equal(half.live, full.live); assert.equal(half.anchor, full.anchor);
 });

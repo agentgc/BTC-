@@ -13,3 +13,6 @@
 - The hourly market is new. It gets graded calls but no paper bets until it has its own proof.
 - GitHub can start a job late or skip one. The next run grades what was missed, with the weights that were live at the time.
 - The exit rules have never been validated.
+
+## Tried for 4.2.0 and rejected
+Seven ways to beat the market's price, each scored only on later windows (39,912 checkpoints, 5m and 15m): recalibrating it, its recent direction, the 5m and 15m markets checked against each other, Bitcoin's recent moves, all of these together, a tree model, and that tree model averaged with the market. None was more accurate than the market. The tree models were clearly worse.

@@ -68,7 +68,7 @@ def build(C, cache):
             c = [C.get(end - 60 * i) for i in range(67, 0, -1)]
             if any(x is None for x in c): continue
             r = T.raw_model(c, c[-1]["c"], w["K"], left, TF)
-            if r: S.append({"start": w["start"], "tf": TF, "left": left, "y": w["y"], "mkt": m, "r": r, "nxt": w["nxt"].get(str(left)), "rate": w.get("rate"),
+            if r: S.append({"start": w["start"], "tf": TF, "left": left, "y": w["y"], "mkt": m, "r": r, "K": w["K"], "final": (cache.get(str(w["start"] + TF)) or {}).get("K"), "nxt": w["nxt"].get(str(left)), "rate": w.get("rate"),
                             "f": T.feats(r, m, TF), "g": T.anchor_feats(r, m, TF)})
     return sorted(S, key=lambda s: (s["start"], -s["left"]))
 

@@ -13,6 +13,11 @@ assert L.record(log, W(T0 + 3600, .2), [S(300, T0 + 300), S(300, T0 + 3300), S(3
 used = {(x[0], x[1]): x[3] for x in log["rows"]}; assert used[(300, T0 + 3300)] == .6 and used[(300, T0 + 3600)] == .7, used   # late windows get the weights that were live then
 assert L.record({"since": None, "rows": [], "days": {}, "models": []}, W(T0, .1, False), [S(3600, T0 + 3600)]) == 0     # no hourly weights yet: no hourly grade
 s = L.summary(log, T0 + 7200); assert s["all"]["n"] == 5 == sum(d["n"] for d in s["days"]) and s["all"]["acc"] == 1, s
+# start against end: each call uses the weights saved before that call, both calls are needed, nothing is counted twice
+E2 = lambda start, left: {**S(300, start, left), "K": 5.0, "final": 6.0}; X = [E2(T0 - 180, 240), E2(T0 - 180, 60), E2(T0 + 3420, 240), E2(T0 + 3420, 60), E2(T0 + 3900, 240)]
+assert L.record_path(log, X) == 1 and L.record_path(log, X) == 0, log["path"]  # first: start call was due before any save. last: no end call
+assert log["path"][0][3:7] == [.6, .55, .7, .55] and log["path"][0][7:] == [5.0, 6.0], log["path"]; q = L.summary(log, T0 + 7200)["path"]["byTf"]["300"]; assert q["n"] == 1 and q["flips"] == 0 and q["end"] == 1
+assert L.trust({"n": 299, "gap": [-1, -1, -1]}) == .5 and L.trust({"n": 300, "gap": [0, -1, 1]}) == .5 and L.trust({"n": 300, "gap": [-1, -1, -.1]}) == 1 and L.trust({"n": 0}) == .5
 T.p_live = real
 # hourly market: address, trades, settlement
 assert H.slug(1798387200) == "btc-updown-1h-1798387200"

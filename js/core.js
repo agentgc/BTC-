@@ -43,7 +43,8 @@ export function rawModel(c, price, K, left, tf, official = true, fwd = null) {
 export const feats = (r, mkt, tf) => { const lr = logit(r.raw); return [1, lr, (mkt - r.raw) * 4, r.cadj * 20, r.mom * 20, tf === 3600 ? 0 : tf === 900 ? .5 : -.5, r.el - .5, clamp(Math.log(r.sg / 2e-5), -1.5, 1.5), r.z / 3, lr * (r.el - .5)]; };
 export const anchorFeats = (r, mkt, tf) => { const lm = logit(mkt, .002), g = logit(r.raw) - lm; return [g, g * (r.el - .5), g * (tf === 3600 ? 0 : tf === 900 ? .5 : -.5), lm]; };
 export const pLive = (w, r, mkt, tf) => clamp(sigmoid(dot(w, feats(r, mkt, tf))), .02, .98);
-export const pAnchor = (w, r, mkt, tf) => clamp(sigmoid(logit(mkt, .002) + dot(w, anchorFeats(r, mkt, tf))), .002, .998);
+// trust: how far the shown call may move from the market. The hourly job sets it (learn/livelog.py).
+export const pAnchor = (w, r, mkt, tf, trust = 1) => clamp(sigmoid(logit(mkt, .002) + trust * dot(w, anchorFeats(r, mkt, tf))), .002, .998);
 export function validWeights(d) {
   const ok = (a, n) => Array.isArray(a) && a.length === n && a.every(Number.isFinite);
   return !!d && d.schema === 3 && !d.synthetic && ok(d.w, 10) && ok(d.anchor, 4);
@@ -54,7 +55,7 @@ export function validWeights(d) {
 export const weightsFor = (W, tf) => tf !== 3600 ? W : W?.hour ? { schema: 3, ...W.hour } : null;
 export function predict(r, mkt, tf, all) {
   const W = weightsFor(all, tf), have = validWeights(W) && mkt != null, learned = have ? pLive(W.w, r, mkt, tf) : null, anchor = have ? pAnchor(W.anchor, r, mkt, tf) : null, live = have && W.useLearned ? learned : r.raw;
-  return { raw: r.raw, learned, anchor, favorite: mkt, live, call: have ? (W.call === 'anchor' ? anchor : live) : tf === 3600 && mkt != null ? mkt : r.raw };
+  return { raw: r.raw, learned, anchor, favorite: mkt, live, call: have ? (W.call === 'anchor' ? pAnchor(W.anchor, r, mkt, tf, W.trust ?? 1) : live) : tf === 3600 && mkt != null ? mkt : r.raw };
 }
 // Ledger names count minutes (btc-updown-60m-<start>). Polymarket calls that market 1h.
 export const polySlug = slug => slug.replace('-60m-', '-1h-');
@@ -113,11 +114,11 @@ export function decide(i, rule) { // i: {pUp, official, quotes, rate, left, tf, 
 }
 
 /* ---------- ledger + guardrails ---------- */
-export const emptyLedger = () => ({ v: 3, trades: [], shadow: [], obs: {}, windows: [], strikes: [], contests: [], active: null, agg: {}, brier: {}, duel: {}, seen: {}, calls: [] });
+export const emptyLedger = () => ({ v: 3, trades: [], shadow: [], obs: {}, windows: [], strikes: [], contests: [], active: null, agg: {}, brier: {}, duel: {}, seen: {}, calls: [], path: {}, ends: [] });
 export function fixLedger(L) { // tolerate missing or damaged fields
   const e = emptyLedger(); if (!L || typeof L !== 'object') return e;
-  for (const k of ['trades', 'shadow', 'windows', 'strikes', 'contests', 'calls']) e[k] = Array.isArray(L[k]) ? L[k] : [];
-  for (const k of ['agg', 'brier', 'duel', 'seen']) if (L[k] && typeof L[k] === 'object') e[k] = L[k];
+  for (const k of ['trades', 'shadow', 'windows', 'strikes', 'contests', 'calls', 'ends']) e[k] = Array.isArray(L[k]) ? L[k] : [];
+  for (const k of ['agg', 'brier', 'duel', 'seen', 'path']) if (L[k] && typeof L[k] === 'object') e[k] = L[k];
   e.obs = L.obs && typeof L.obs === 'object' && !Array.isArray(L.obs) ? L.obs : {}; e.active = e.contests.some(c => c.id === L.active) ? L.active : null; return e;
 }
 export const isOpen = t => t.pl == null; // stays open until paid out, not just until the clock ends
@@ -225,6 +226,7 @@ export function settleWindow(L, slug, out, final, now) {
     if (o.raw != null && o.learned != null) { b.nLearned = (b.nLearned || 0) + 1; add('learned', o.learned); add('rawSame', o.raw); }
     gradeDuel(L, slug, o, y, out, now); delete L.obs[slug];
   }
+  if (L.path[slug]) { L.ends = [{ slug, ...L.path[slug], out, final }, ...L.ends.filter(e => e.slug !== slug)].slice(0, 60); delete L.path[slug]; }
   if (!L.windows.some(w => w.slug === slug)) L.windows = [{ slug, out, final }, ...L.windows].slice(0, 20);
 }
 // Original vs learned vs market: same window, same second. The original's own total also counts windows where another was missing.
@@ -246,8 +248,26 @@ export function duelStats(L, tfs = [300, 900]) { // same shape as the scores in 
 export const originalTotals = L => { const a = L.duel.all || { n: 0 }, wait = Object.values(L.obs).filter(o => o.orig != null).length; return { made: a.n + wait, graded: a.n, brier: a.n ? a.b / a.n : null, acc: a.n ? a.h / a.n : null }; };
 export function prune(L, now) { // drop unbet observations that never resolved; bets are never dropped
   const old = slug => +slug.split('-')[3] * 1000 < now - 1728e5;
-  L.shadow = L.shadow.filter(s => !old(s.slug)); for (const k of Object.keys(L.obs)) if (old(k)) delete L.obs[k];
+  L.shadow = L.shadow.filter(s => !old(s.slug)); for (const k of Object.keys(L.obs)) if (old(k)) delete L.obs[k]; for (const k of Object.keys(L.path)) if (old(k)) delete L.path[k];
   L.strikes = L.strikes.slice(-500); return L;
+}
+
+/* ---------- start call against end call ---------- */
+export const MARKS = Object.freeze({ 300: [240, 60], 900: [720, 60], 3600: [2700, 120] }); // seconds left. Same moments as learn/livelog.py
+export const markDue = (tf, left) => MARKS[tf].findIndex(at => left <= at && left > at - 8); // 0 start, 1 end, -1 neither
+export function notePath(L, slug, i, { p, price, strike }) { // first write wins, so a call can never be revised later
+  const x = L.path[slug] ??= {}, k = i ? 'end' : 'start'; if (x[k] || p == null) return false;
+  x[k] = { p: +p.toFixed(4), price: +price.toFixed(2) }; if (strike) x.strike = strike; return true;
+}
+export function pathStory(a, b) { // plain words for what happened between two chances of Up
+  const up = p => p >= .5, side = p => up(p) ? 'Up' : 'Down', d = Math.round((up(a) ? b - a : a - b) * 100);
+  return up(a) !== up(b) ? `Flipped from ${side(a)} to ${side(b)}` : Math.abs(d) < 3 ? `Held ${side(a)}` : `Held ${side(a)}, ${Math.abs(d)} points ${d > 0 ? 'surer' : 'less sure'}`;
+}
+// The 24/7 record plus anything this device saw that the job has not graded yet, newest first.
+export function mergeEnds(shared, device, tf) {
+  const S = (shared || []).filter(r => r[0] === tf).map(r => ({ start: r[1], y: r[2], a: r[3], b: r[5], K: r[7], F: r[8] })), have = new Set(S.map(r => r.start));
+  const D = (device || []).map(e => ({ e, k: e.slug.split('-') })).filter(({ k }) => parseInt(k[2]) * 60 === tf && !have.has(+k[3])).map(({ e, k }) => ({ start: +k[3], y: +(e.out === 'Up'), a: e.start?.p ?? null, b: e.end?.p ?? null, K: e.strike ?? null, F: e.final ?? null }));
+  return [...S, ...D].sort((x, y) => y.start - x.start);
 }
 
 /* ---------- honest statistics ---------- */

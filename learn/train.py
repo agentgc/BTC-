@@ -86,7 +86,7 @@ def anchor_feats(r, mkt, tf):
     return [g, g * (r["el"] - .5), g * (0 if tf == 3600 else .5 if tf == 900 else -.5), lm]
 
 def p_live(w, r, mkt, tf): return clamp(sigmoid(dot(w, feats(r, mkt, tf))), .02, .98)
-def p_anchor(w, r, mkt, tf): return clamp(sigmoid(logit(mkt, .002) + dot(w, anchor_feats(r, mkt, tf))), .002, .998)
+def p_anchor(w, r, mkt, tf, trust=1): return clamp(sigmoid(logit(mkt, .002) + trust * dot(w, anchor_feats(r, mkt, tf))), .002, .998)
 
 # ---------- the original pre-v3 model (commit b74da09), shadow only ----------
 # original_core / original_feats / original_blend mirror js/original.js. Rebuilt from 1-minute candles, so three
@@ -222,7 +222,7 @@ def build(C, cache):
             r = raw_model(c, c[-1]["c"], w["K"], left, w["tf"])
             prev = cache.get(f"btc-updown-{w['tf']//60}m-{w['start'] - w['tf']}", {}).get("y")
             o = r and original_inputs(c, w["K"], left, w["tf"], m, prev)
-            if o: S.append({"start": w["start"], "tf": w["tf"], "left": left, "y": w["y"], "mkt": m, "r": r,
+            if o: S.append({"start": w["start"], "tf": w["tf"], "left": left, "y": w["y"], "mkt": m, "r": r, "K": w["K"], "final": w.get("final"),
                             "nxt": m if SYNTH else w.get("nxt", {}).get(str(left)),
                             "f": feats(r, m, w["tf"]), "g": anchor_feats(r, m, w["tf"]),
                             "o": o})
@@ -386,10 +386,11 @@ def main():
         except (OSError, ValueError): old = None
         try: H = hour.build(C, hour.update_cache())
         except Exception as ex: print("hourly market skipped this run:", repr(ex)); hrep["why"] = "its data did not load this run"
-        log = livelog.load(); print("live record +", livelog.record(log, old, S + H)); livelog.save(log); rep["live"] = livelog.summary(log, int(time.time()))
+        log = livelog.load(); print("live record +", livelog.record(log, old, S + H), "start/end +", livelog.record_path(log, S + H)); livelog.save(log); rep["live"] = livelog.summary(log, int(time.time()))
         if H: hrep, hw = hour.learn(H)
         elif old and old.get("hour"): hw = old["hour"]  # keep the last good hourly weights
-    rep["hour"] = hrep
+    rep["hour"] = hrep; trust = {"trust": livelog.trust(rep["live"]["all"])} if not SYNTH else {}
+    if hw: hw["trust"] = livelog.trust(rep["live"]["byTf"]["3600"])
     print(len(S), "samples,", nwin(S), "windows")
     if nwin(S) < 1000: raise SystemExit("too few usable windows; keeping the old files")
     T = walk_forward(S); sc = score(T); vs = run_variants(T)
@@ -406,7 +407,7 @@ def main():
     dump("report.json", rep)
     dump("weights.json", {"schema": 3, "updated": stamp, "synthetic": synthetic, "windows": nwin(S), "samples": len(S),
                           "features": FEATURES, "w": [round(v, 5) for v in wl],
-                          "anchorFeatures": ANCHOR, "anchor": [round(v, 5) for v in wa], "useLearned": gate["useLearned"], "call": call,
+                          "anchorFeatures": ANCHOR, "anchor": [round(v, 5) for v in wa], "useLearned": gate["useLearned"], "call": call, **trust,
                           "trainedTo": {str(tf): max((s["start"] + tf for s in S if s["tf"] == tf), default=None) for tf in SNAPS}, **({"hour": hw} if hw else {})})
     print(json.dumps({"score": sc, "forward": fwd, "gate": gate, "live": live}))
 
@@ -416,7 +417,7 @@ def fixtures():
         p = 50000.; c = []
         for i in range(67):
             o = p; p *= math.exp(rnd.gauss(0, .0004)); c.append({"t": i * 60, "lo": min(o, p) * .9999, "hi": max(o, p) * 1.0001, "o": o, "c": p, "v": rnd.uniform(1, 9)})
-        tf = rnd.choice((300, 900, 3600)); left = rnd.choice(SNAPS.get(tf, (2700, 1800, 900, 300, 120)) + (35, 20)); K = p * math.exp(rnd.gauss(0, .0008)); m = rnd.uniform(.03, .97); off = rnd.random() < .7
+        tf = rnd.choice((300, 900, 3600)); left = rnd.choice(SNAPS.get(tf, (2700, 1800, 900, 300, 120)) + (35, 20)); K = p * math.exp(rnd.gauss(0, .0008)); m = rnd.uniform(.03, .97); trust = rnd.choice((.5, 1)); off = rnd.random() < .7
         wl = [rnd.gauss(0, .5) for _ in FEATURES]; wa = [rnd.gauss(0, .3) for _ in ANCHOR]
         r = raw_model(c, p, K, left, tf, off)
         osg, mom, flow, cadj, avg = 3e-5, rnd.uniform(-.01, .01), rnd.uniform(-.01, .01), original_chart(c, p, 3e-5, left, tf), p * 1.0002
@@ -424,7 +425,7 @@ def fixtures():
         of = original_feats(oraw, m, cadj, mom, flow, prev, tf, left, osg, hour, p * .9999, K)
         out.append({"o": {"sg": osg, "mom": mom, "flow": flow, "cadj": cadj, "avg": avg, "hour": hour, "prev": prev, "s15": seed_sigma(c, 15), "s60": seed_sigma(c, 60),
                     "raw": oraw, "p": original_blend(oraw, of, ORIG["w"], ORIG["nWin"])}, "c": c, "price": p, "K": K, "left": left, "tf": tf, "off": off, "mkt": m, "wl": wl, "wa": wa,
-                    "raw": r["raw"], "live": p_live(wl, r, m, tf), "anchor": p_anchor(wa, r, m, tf)})
+                    "raw": r["raw"], "live": p_live(wl, r, m, tf), "trust": trust, "anchor": p_anchor(wa, r, m, tf, trust)})
     print(json.dumps(out))
 
 if __name__ == "__main__":

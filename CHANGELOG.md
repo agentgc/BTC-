@@ -1,3 +1,9 @@
+# 4.2.0: start vs end, smoother chart
+- **Start call vs end call:** each window locks a call near the start (4:00, 12:00 or 45:00 left) and near the end (1:00, 1:00 or 2:00 left), then shows both beside the result. The hourly job keeps the same record 24/7, using only weights saved before each call.
+- **Shown odds stay closer to the market:** half as far from it as before, because straying further scored worse on the live record. Goes back to full only if 300+ graded calls show it helps. The paper buy rule is unchanged.
+- **Chart:** moves continuously instead of once a second, keeps a steady time scale, and marks the start call.
+- **Fixed:** open sections no longer snap shut when the page updates.
+
 # 4.1.0: hourly market fixed
 - Polymarket renamed the hourly market and moved it from Binance to Chainlink's 60-second average in November 2026. The page and the job now use the same source and maths for all three markets.
 - Empty gauges no longer look like a Down call while prices load.
